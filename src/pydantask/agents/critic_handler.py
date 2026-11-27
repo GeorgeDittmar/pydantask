@@ -12,12 +12,22 @@ callbacks that delegate back to ``DeepAgent``'s checkpointing methods.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Callable
 
 from loguru import logger
 from pydantic_ai import RunContext
 
-from pydantask.models import TaskItem, TaskQAResult, TaskStatus
+from pydantask.models import ArtifactRef, TaskItem, TaskQAResult, TaskStatus
+
+# Pattern to extract file references from task objectives
+# Matches: "write trainer.py", "create README.md", "produce report.json",
+#           "Build trainer.py and create README.md",
+#           "Create a well-documented README.md file"
+_FILE_NAME_RE = re.compile(
+    r"""(?:write|create|produce|generate|output|build|make|deliver)\s+(?:[a-zA-Z0-9_\- ]*?\s+)?["']?(\w+\.\w+)["']?""",
+    re.IGNORECASE,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -44,6 +54,7 @@ class CriticHandler:
         self,
         record_event_cb: Callable,
         record_task_status_event_cb: Callable,
+        set_output_file_cb: Callable | None = None,
     ) -> None:
         """Initialize CriticHandler.
 
@@ -52,9 +63,13 @@ class CriticHandler:
                 ``DeepAgent._record_event``).
             record_task_status_event_cb: Callback for status-change events
                 (delegates to ``DeepAgent._record_task_status_event``).
+            set_output_file_cb: Optional callback invoked when a task completes
+                and should be auto-declared as an output file. Signature:
+                ``(task_id: int, filename: str, mime_type: str) -> None``.
         """
         self._record_event_cb = record_event_cb
         self._record_task_status_event_cb = record_task_status_event_cb
+        self._set_output_file_cb = set_output_file_cb
 
         self._tools: dict[str, Callable] = {
             "handle_critic_result": self.handle_critic_result,
@@ -94,6 +109,11 @@ class CriticHandler:
             task.status = TaskStatus.COMPLETED
             task.error_msg = None
             await self._record_task_status_event_cb(task.task_id, task.status)
+
+            # Auto-declare output files when a task completes.
+            # This ensures files are exported even if the supervisor forgets.
+            await self._auto_declare_output(task)
+
             return
 
         if task.attempt_count >= task.max_attempts:
@@ -117,3 +137,109 @@ class CriticHandler:
                 "sub_task_objective": task.sub_task_objective,
             },
         )
+
+    async def _auto_declare_output(self, task: TaskItem) -> None:
+        """Auto-declare output files for a completed task.
+
+        Checks three sources in priority order:
+        1. Explicit ``output_file`` set in task metadata by the supervisor
+           during planning (``create_plan`` or ``add_task``).
+        2. Artifacts attached to the task result via ``put_artifact``
+           + ``attach_artifact_to_result``.
+        3. File name extracted from the task objective (e.g. "write trainer.py").
+
+        Only calls ``set_output_file_cb`` if the file hasn't already been
+        declared (avoids duplicates from retries).
+
+        Args:
+            task: The completed ``TaskItem``.
+        """
+        if not self._set_output_file_cb:
+            return
+
+        # Gather candidate filenames from each source.
+        candidates: list[tuple[str, str]] = []  # (filename, mime_type)
+
+        # Source 1: explicit metadata output_file
+        explicit_file = task.metadata.get("output_file")
+        if explicit_file and isinstance(explicit_file, str):
+            candidates.append((explicit_file, self._guess_mime(explicit_file)))
+
+        # Source 2: artifacts with filenames
+        if task.result and task.result.artifacts:
+            for ref in task.result.artifacts:
+                if isinstance(ref, ArtifactRef) and ref.name:
+                    candidates.append((ref.name, ref.mime_type))
+                elif isinstance(ref, dict) and ref.get("name"):
+                    candidates.append((ref["name"], ref.get("mime_type", "text/plain")))
+
+        # Source 3: extract from objective (only if no explicit metadata was set)
+        # When the supervisor explicitly sets output_file, we honour that choice
+        # and do NOT supplement with files mentioned in the objective.
+        if not explicit_file:
+            objective_file = _FILE_NAME_RE.search(task.sub_task_objective)
+            if objective_file:
+                fname = objective_file.group(1)
+                all_declared = {c[0] for c in candidates}
+                if fname not in all_declared:
+                    candidates.append((fname, self._guess_mime(fname)))
+
+        # Declare each candidate that hasn't been declared yet.
+        declared = {f["filename"] for f in task.metadata.get("output_files", [])}
+        for filename, mime_type in candidates:
+            if filename in declared:
+                continue
+            try:
+                self._set_output_file_cb(task.task_id, filename, mime_type)
+            except Exception:
+                logger.warning(
+                    f"Auto-declare output failed for task {task.task_id}, "
+                    f"file '{filename}': {repr(Exception())}"
+                )
+
+    @staticmethod
+    def _guess_mime(filename: str) -> str:
+        """Guess MIME type from a filename extension."""
+        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        _EXT_MIME = {
+            "py": "text/x-python",
+            "md": "text/markdown",
+            "txt": "text/plain",
+            "json": "application/json",
+            "yaml": "text/yaml",
+            "yml": "text/yaml",
+            "csv": "text/csv",
+            "html": "text/html",
+            "htm": "text/html",
+            "css": "text/css",
+            "js": "text/javascript",
+            "ts": "application/typescript",
+            "xml": "text/xml",
+            "png": "image/png",
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "gif": "image/gif",
+            "svg": "image/svg+xml",
+            "webp": "image/webp",
+            "pdf": "application/pdf",
+            "toml": "text/toml",
+            "ini": "text/plain",
+            "cfg": "text/plain",
+            "sh": "text/x-sh",
+            "bash": "text/x-sh",
+            "zsh": "text/x-sh",
+            "r": "text/x-r",
+            "jl": "text/x-julia",
+            "lua": "text/x-lua",
+            "rb": "text/x-ruby",
+            "rs": "text/x-rust",
+            "go": "text/x-go",
+            "java": "text/x-java",
+            "c": "text/x-c",
+            "cpp": "text/x-c++",
+            "h": "text/x-c",
+            "hpp": "text/x-c++",
+            "sql": "text/x-sql",
+            "proto": "text/x-protobuf",
+        }
+        return _EXT_MIME.get(ext, "text/plain")

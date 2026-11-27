@@ -88,6 +88,9 @@ def make_minimal_pydantask(prompt: str = "obj") -> agent_mod.PydanTask:
     da._checkpoint_recorder = None
     da.checkpoint_path = None
 
+    # Output directory
+    da.output_dir = None
+
     # Planning / registry
     da.seed_plan = None
     da.planning_mode = "llm"
@@ -130,10 +133,31 @@ def make_minimal_pydantask(prompt: str = "obj") -> agent_mod.PydanTask:
         lambda capability, step, ctx: da.execute(capability, step, ctx)
     )
 
+    # Runtime state for auto-declare output file callback
+    da._runtime_state = RuntimeState(
+        objective=prompt,
+        plan={},
+        next_task_id=1,
+        capability_registry={},
+    )
+
     # Critic handler (extracted) — needed for handle_critic_result
+    def _auto_set_output_file(task_id: int, filename: str, mime_type: str) -> None:
+        # Directly access the task via da._runtime_state.plan
+        for t in da._runtime_state.plan.values():
+            if t.task_id == task_id:
+                t.metadata.setdefault("output_files", [])
+                existing = {f["filename"] for f in t.metadata["output_files"]}
+                if filename not in existing:
+                    t.metadata["output_files"].append({
+                        "filename": filename,
+                        "mime_type": mime_type,
+                    })
+
     da._critic_handler = CriticHandler(
         record_event_cb=AsyncMock(),
         record_task_status_event_cb=AsyncMock(),
+        set_output_file_cb=_auto_set_output_file,
     )
 
     return da
@@ -191,6 +215,144 @@ def test_deep_agent_init_sets_registry_keys(monkeypatch: pytest.MonkeyPatch):
     assert "write_to_file_system" not in all_tool_names
     assert "save_task_context" not in all_tool_names
     assert "read_task_context" not in all_tool_names
+
+
+@pytest.mark.asyncio
+async def test_create_plan_basic(runtime_state: RuntimeState):
+    """Test basic create_plan functionality."""
+    da = make_minimal_pydantask()
+    ctx = SimpleNamespace(deps=runtime_state)
+
+    tasks = [
+        {
+            "objective": "Research task",
+            "capability": "research_agent",
+            "dependencies": [],
+        },
+        {
+            "objective": "Write report",
+            "capability": "producer_agent",
+            "dependencies": [1],
+        },
+    ]
+
+    result = await da.create_plan(
+        ctx,
+        tasks=tasks,
+        reasoning="Sequential research and write",
+        final_task_id=2,
+    )
+
+    assert "Plan created with 2 tasks" in result
+    assert "Final task: 2" in result
+    assert runtime_state.next_task_id == 3
+    assert len(runtime_state.plan) == 2
+    assert runtime_state.plan[1].sub_task_objective == "Research task"
+    assert runtime_state.plan[2].sub_task_objective == "Write report"
+    assert runtime_state.plan[2].is_final is True
+    assert runtime_state.plan[2].sub_task_dependencies == [1]
+    assert runtime_state.planning_complete is True
+
+
+@pytest.mark.asyncio
+async def test_create_plan_auto_final_task(runtime_state: RuntimeState):
+    """Test that create_plan marks the last task as final by default."""
+    da = make_minimal_pydantask()
+    ctx = SimpleNamespace(deps=runtime_state)
+
+    tasks = [
+        {"objective": "Task 1", "capability": "worker_agent", "dependencies": []},
+        {"objective": "Task 2", "capability": "producer_agent", "dependencies": [1]},
+    ]
+
+    result = await da.create_plan(
+        ctx,
+        tasks=tasks,
+        reasoning="Auto-final test",
+    )
+
+    assert "Final task: 2" in result
+    assert runtime_state.plan[2].is_final is True
+    assert runtime_state.plan[1].is_final is False
+
+
+@pytest.mark.asyncio
+async def test_create_plan_empty_tasks(runtime_state: RuntimeState):
+    """Test that create_plan rejects empty task list."""
+    da = make_minimal_pydantask()
+    ctx = SimpleNamespace(deps=runtime_state)
+
+    result = await da.create_plan(
+        ctx,
+        tasks=[],
+        reasoning="Empty plan",
+    )
+
+    assert "Error" in result
+    assert "empty task list" in result
+
+
+@pytest.mark.asyncio
+async def test_create_plan_missing_objective(runtime_state: RuntimeState):
+    """Test that create_plan validates task structure."""
+    da = make_minimal_pydantask()
+    ctx = SimpleNamespace(deps=runtime_state)
+
+    tasks = [
+        {"capability": "worker_agent", "dependencies": []},  # Missing objective
+    ]
+
+    result = await da.create_plan(
+        ctx,
+        tasks=tasks,
+        reasoning="Missing objective test",
+    )
+
+    assert "Error" in result
+    assert "missing 'objective'" in result
+
+
+@pytest.mark.asyncio
+async def test_create_plan_missing_capability(runtime_state: RuntimeState):
+    """Test that create_plan validates task structure."""
+    da = make_minimal_pydantask()
+    ctx = SimpleNamespace(deps=runtime_state)
+
+    tasks = [
+        {"objective": "Task 1"},  # Missing capability
+    ]
+
+    result = await da.create_plan(
+        ctx,
+        tasks=tasks,
+        reasoning="Missing capability test",
+    )
+
+    assert "Error" in result
+    assert "missing 'capability'" in result
+
+
+@pytest.mark.asyncio
+async def test_create_plan_with_parameters(runtime_state: RuntimeState):
+    """Test that create_plan passes parameters to tasks."""
+    da = make_minimal_pydantask()
+    ctx = SimpleNamespace(deps=runtime_state)
+
+    tasks = [
+        {
+            "objective": "Callable task",
+            "capability": "my_callable",
+            "parameters": {"arg1": "value1", "arg2": 42},
+        },
+    ]
+
+    await da.create_plan(
+        ctx,
+        tasks=tasks,
+        reasoning="Parameters test",
+    )
+
+    assert runtime_state.plan[1].parameters == {"arg1": "value1", "arg2": 42}
 
 
 @pytest.mark.asyncio
@@ -1184,3 +1346,169 @@ def test_select_final_result_priority_ordering(runtime_state: RuntimeState):
     # No completed tasks
     runtime_state.plan = {}
     assert da._select_final_result(runtime_state) is None
+
+
+# ---------------------------------------------------------------------------
+# Auto-declare output files
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_auto_declare_from_explicit_metadata():
+    """Auto-declare when supervisor set output_file in metadata during planning."""
+    da = make_minimal_pydantask()
+    task = TaskItem(
+        task_id=1,
+        overall_objective=da.objective,
+        sub_task_objective="Write a report",
+        capability="worker_agent",
+        status=TaskStatus.COMPLETED,
+        result=TaskResult(task_id=1, status=TaskStatus.COMPLETED, summary="done"),
+        metadata={"output_file": "report.md"},
+    )
+    da._runtime_state.plan[1] = task
+
+    await da._critic_handler.handle_critic_result(
+        task, TaskQAResult(task_id=1, passed=True, reasoning="good", task_feedback="")
+    )
+
+    assert task.status == TaskStatus.COMPLETED
+    assert "output_files" in task.metadata
+    assert task.metadata["output_files"] == [
+        {"filename": "report.md", "mime_type": "text/markdown"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_auto_declare_from_artifact():
+    """Auto-declare when task result has artifacts with filenames."""
+    from pydantask.models import ArtifactRef
+
+    da = make_minimal_pydantask()
+    artifact = ArtifactRef(
+        artifact_id="abc123",
+        uri="artifact://abc123",
+        name="trainer.py",
+        mime_type="text/x-python",
+        size_bytes=1024,
+        sha256="abc123",
+    )
+    task = TaskItem(
+        task_id=1,
+        overall_objective=da.objective,
+        sub_task_objective="Build training script",
+        capability="producer_agent",
+        status=TaskStatus.COMPLETED,
+        result=TaskResult(
+            task_id=1,
+            status=TaskStatus.COMPLETED,
+            summary="done",
+            artifacts=[artifact],
+        ),
+        metadata={},
+    )
+    da._runtime_state.plan[1] = task
+
+    await da._critic_handler.handle_critic_result(
+        task, TaskQAResult(task_id=1, passed=True, reasoning="good", task_feedback="")
+    )
+
+    assert "output_files" in task.metadata
+    assert task.metadata["output_files"] == [
+        {"filename": "trainer.py", "mime_type": "text/x-python"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_auto_declare_from_objective():
+    """Auto-declare when task objective mentions a file name."""
+    da = make_minimal_pydantask()
+    task = TaskItem(
+        task_id=1,
+        overall_objective=da.objective,
+        sub_task_objective="Create a well-documented README.md file with setup instructions",
+        capability="worker_agent",
+        status=TaskStatus.COMPLETED,
+        result=TaskResult(task_id=1, status=TaskStatus.COMPLETED, summary="done"),
+        metadata={},
+    )
+    da._runtime_state.plan[1] = task
+
+    await da._critic_handler.handle_critic_result(
+        task, TaskQAResult(task_id=1, passed=True, reasoning="good", task_feedback="")
+    )
+
+    assert "output_files" in task.metadata
+    assert task.metadata["output_files"] == [
+        {"filename": "README.md", "mime_type": "text/markdown"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_auto_declare_no_duplicate_from_retry():
+    """Auto-declare doesn't duplicate on retry attempts."""
+    da = make_minimal_pydantask()
+    task = TaskItem(
+        task_id=1,
+        overall_objective=da.objective,
+        sub_task_objective="Write report",
+        capability="worker_agent",
+        status=TaskStatus.COMPLETED,
+        result=TaskResult(task_id=1, status=TaskStatus.COMPLETED, summary="done"),
+        metadata={"output_files": [{"filename": "report.md", "mime_type": "text/markdown"}]},
+    )
+    da._runtime_state.plan[1] = task
+
+    await da._critic_handler.handle_critic_result(
+        task, TaskQAResult(task_id=1, passed=True, reasoning="good", task_feedback="")
+    )
+
+    assert len(task.metadata["output_files"]) == 1
+    assert task.metadata["output_files"][0]["filename"] == "report.md"
+
+
+@pytest.mark.asyncio
+async def test_auto_declare_noop_without_callback():
+    """Auto-declare does nothing when no callback is configured."""
+    handler = CriticHandler(
+        record_event_cb=AsyncMock(),
+        record_task_status_event_cb=AsyncMock(),
+    )
+    task = TaskItem(
+        task_id=1,
+        overall_objective="obj",
+        sub_task_objective="write report.md",
+        capability="worker_agent",
+        status=TaskStatus.COMPLETED,
+        result=TaskResult(task_id=1, status=TaskStatus.COMPLETED, summary="done"),
+        metadata={"output_file": "report.md"},
+    )
+
+    await handler.handle_critic_result(
+        task, TaskQAResult(task_id=1, passed=True, reasoning="good", task_feedback="")
+    )
+
+    assert "output_files" not in task.metadata
+
+
+@pytest.mark.asyncio
+async def test_auto_declare_prioritizes_metadata_over_objective():
+    """Explicit metadata output_file takes priority over objective extraction."""
+    da = make_minimal_pydantask()
+    task = TaskItem(
+        task_id=1,
+        overall_objective=da.objective,
+        sub_task_objective="Build trainer.py and create README.md",
+        capability="worker_agent",
+        status=TaskStatus.COMPLETED,
+        result=TaskResult(task_id=1, status=TaskStatus.COMPLETED, summary="done"),
+        metadata={"output_file": "survey.md"},
+    )
+    da._runtime_state.plan[1] = task
+
+    await da._critic_handler.handle_critic_result(
+        task, TaskQAResult(task_id=1, passed=True, reasoning="good", task_feedback="")
+    )
+
+    assert len(task.metadata["output_files"]) == 1
+    assert task.metadata["output_files"][0]["filename"] == "survey.md"

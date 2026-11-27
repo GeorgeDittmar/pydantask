@@ -62,6 +62,7 @@ from pydantask.models import (
     CapabilityDescription,
     TaskResult,
     ArtifactRef,
+    OutputFile,
     PydanTaskRunResult,
     TaskRunDeps,
     TracingBackend,
@@ -70,6 +71,7 @@ from pydantask.models import (
 # Default tool wiring is intentionally in-memory focused.
 # Filesystem tools still exist in `pydantask.tools.default_tools` but are not enabled by default.
 from pydantask.tools.default_tools import (
+    DEFAULT_DIR,
     append_scratch_note,
     fetch_url_content,
     get_current_datetime,
@@ -162,6 +164,7 @@ class PydanTask:
         checkpoint_dir: Path | str | None = None,
         resume_from_checkpoint: bool = False,
         verbose_logging: bool = False,
+        output_dir: Path | str | None = None,
         supervisor_context: str | None = None,
         critic_context: str | None = None,
     ):
@@ -192,6 +195,9 @@ class PydanTask:
                 checkpoint when starting the orchestrator.
             verbose_logging: If ``True``, log richer debugging information during
                 execution.
+            output_dir: Optional directory to export all produced artifacts and
+                workspace files to. When configured, ``PydanTaskRunResult.output_files``
+                will contain paths to all exported files.
             supervisor_context: Additional domain context or rules injected into the
                 supervisor agent's system prompt. Use to provide background knowledge,
                 evaluation criteria, or constraints that shape how the supervisor plans
@@ -226,6 +232,10 @@ class PydanTask:
         self.max_concurrent_tasks: int = max_concurrent_tasks
         self.token_budget: Union[int, None] = set_token_budget
         self.verbose = verbose_logging
+        self.output_dir: Path | None = None
+        if output_dir is not None:
+            self.output_dir = Path(output_dir)
+            self.output_dir.mkdir(parents=True, exist_ok=True)
         # self.output_type = output_type
         self.planning_mode = ""
         self.seed_plan: Union[Plan, None] = None
@@ -326,9 +336,26 @@ class PydanTask:
         )
 
         # Critic handler (extracted for testability).
+        # set_output_file_cb is a sync callback that auto-declares output files
+        # when a task passes QA. This ensures files are exported even if the
+        # supervisor forgets to call declare_output_file.
+        def _auto_set_output_file(task_id: int, filename: str, mime_type: str) -> None:
+            for task in self._runtime_state.plan.values():
+                if task.task_id == task_id:
+                    task.metadata.setdefault("output_files", [])
+                    # Avoid duplicates
+                    existing = {f["filename"] for f in task.metadata["output_files"]}
+                    if filename not in existing:
+                        task.metadata["output_files"].append({
+                            "filename": filename,
+                            "mime_type": mime_type,
+                        })
+                    break
+
         self._critic_handler = CriticHandler(
             record_event_cb=self._record_event,
             record_task_status_event_cb=self._record_task_status_event,
+            set_output_file_cb=_auto_set_output_file,
         )
 
         self._critic_agent = Agent(
@@ -884,6 +911,8 @@ class PydanTask:
             self._supervisor_tools.add_task,
             self._supervisor_tools.patch_task,
             self._supervisor_tools.mark_final_task,
+            self._supervisor_tools.declare_output_file,
+            self._supervisor_tools.create_plan,
         ]
 
         if self.planning_mode == "fixed":
@@ -1064,6 +1093,24 @@ class PydanTask:
                 runtime_state.next_task_id,
                 payload.get("next_task_id", task.task_id + 1),
             )
+            return
+
+        if event_type == "plan_created":
+            task_list = payload.get("tasks", [])
+            for task_data in task_list:
+                task = TaskItem(**task_data)
+                runtime_state.plan[task.task_id] = task
+                if task.is_final:
+                    # Enforce at-most-one final invariant
+                    for t in runtime_state.plan.values():
+                        if t.task_id != task.task_id:
+                            t.is_final = False
+            runtime_state.next_task_id = max(
+                runtime_state.next_task_id,
+                payload.get("next_task_id", runtime_state.next_task_id),
+            )
+            # Mark planning as complete since create_plan was used
+            runtime_state.planning_complete = True
             return
 
         if event_type == "task_patched":
@@ -1719,6 +1766,26 @@ Instructions:
                 ctx, task_id=task_id, reason=reason
             )
 
+    async def create_plan(
+        self,
+        ctx: RunContext[RuntimeState],
+        tasks: list[dict[str, Any]],
+        reasoning: str = "",
+        final_task_id: int | None = None,
+    ) -> str:
+        """Tool: Create Plan (delegates to :class:`SupervisorTools`).
+
+        Commit a complete DAG plan atomically. The supervisor should use this
+        instead of calling `add_task` repeatedly for the initial planning phase.
+        """
+        async with self._plan_lock:
+            return await self._supervisor_tools.create_plan(
+                ctx,
+                tasks=tasks,
+                reasoning=reasoning,
+                final_task_id=final_task_id,
+            )
+
     def _is_terminal_status(self, status: TaskStatus) -> bool:
         """Delegate to :class:`Scheduler.is_terminal_status`."""
         return self._scheduler.is_terminal_status(status)
@@ -1736,6 +1803,238 @@ Instructions:
     ) -> str:
         """Delegate to :class:`Scheduler.build_deadlock_report`."""
         return self._scheduler.build_deadlock_report(ctx, decision)
+
+    def _resolve_artifact_path(self, ref: ArtifactRef) -> Path | None:
+        """Resolve the on-disk path of an artifact ref.
+
+        Checks the checkpoint artifact directory first, then falls back to the
+        default tools tmp_files directory.
+        """
+        # Try checkpoint directory first.
+        if self.checkpoint_path is not None:
+            cp_root = self.checkpoint_path / ARTIFACT_DIRNAME
+            # Try the URI-based path.
+            uri_path = cp_root / ref.uri
+            if uri_path.exists():
+                return uri_path
+            # Try extracting the hash from artifact_id.
+            if ref.sha256:
+                for ext in (".json", ".md", ".txt", ".yaml", ".csv", ".bin"):
+                    candidate = cp_root / (ref.sha256 + ext)
+                    if candidate.exists():
+                        return candidate
+
+        # Fall back to the default tools tmp_files artifact directory.
+        fallback_root = DEFAULT_DIR / ARTIFACT_DIRNAME
+        if ref.uri:
+            uri_path = fallback_root / ref.uri
+            if uri_path.exists():
+                return uri_path
+        if ref.sha256:
+            for ext in (".json", ".md", ".txt", ".yaml", ".csv", ".bin"):
+                candidate = fallback_root / (ref.sha256 + ext)
+                if candidate.exists():
+                    return candidate
+            # Try glob for any extension.
+            matches = list(fallback_root.glob(ref.sha256 + ".*"))
+            if matches:
+                return matches[0]
+
+        return None
+
+    def _read_artifact_meta(self, artifact_path: Path) -> dict[str, Any] | None:
+        """Read the .meta.json file alongside an artifact, if it exists."""
+        meta_path = artifact_path.parent / (artifact_path.stem + ".meta.json")
+        if meta_path.exists():
+            try:
+                return json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return None
+
+    def _write_to_output_dir(
+        self, content: str | Path, name: str, seen_names: dict[str, int]
+    ) -> str:
+        """Write content or copy a file to the output directory, handling name collisions.
+
+        Args:
+            content: A string to write, or a Path to copy from.
+            name: The destination filename.
+            seen_names: Tracking dict for name collisions.
+
+        Returns:
+            The absolute path of the destination file.
+        """
+        dest = self.output_dir / name
+        if not dest.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, str):
+                dest.write_text(content, encoding="utf-8")
+            else:
+                dest.write_bytes(content.read_bytes())
+            return str(dest.resolve())
+
+        # Collision — append a numeric suffix.
+        stem = dest.stem
+        suffix = dest.suffix
+        counter = seen_names.get(name, 1) + 1
+        seen_names[name] = counter
+        while True:
+            new_name = f"{stem}_{counter}{suffix}"
+            new_dest = self.output_dir / new_name
+            if not new_dest.exists():
+                new_dest.parent.mkdir(parents=True, exist_ok=True)
+                if isinstance(content, str):
+                    new_dest.write_text(content, encoding="utf-8")
+                else:
+                    new_dest.write_bytes(content.read_bytes())
+                return str(new_dest.resolve())
+            counter += 1
+            seen_names[name] = counter
+
+    def _copy_to_output_dir(self, src: Path, name: str, seen_names: dict[str, int]) -> str:
+        """Copy a file to the output directory, handling name collisions.
+
+        Returns the absolute path of the destination file.
+        """
+        return self._write_to_output_dir(src, name, seen_names)
+
+    async def _export_outputs(self) -> list[OutputFile]:
+        """Export agent-produced artifacts to the output directory.
+
+        This handles files stored via the ``put_artifact`` tool. For supervisor-
+        declared output files, see :meth:`_write_declared_outputs`.
+
+        Returns:
+            A list of :class:`OutputFile` records describing each exported file.
+        """
+        if self.output_dir is None:
+            return []
+
+        # Collect already-declared file names to avoid duplicates.
+        declared_names: set[str] = set()
+        for task in self._runtime_state.plan.values():
+            file_decls = task.metadata.get("output_files")
+            if isinstance(file_decls, list):
+                for decl in file_decls:
+                    if isinstance(decl, dict) and decl.get("filename"):
+                        declared_names.add(decl["filename"])
+
+        outputs: list[OutputFile] = []
+        seen_names: dict[str, int] = {}
+
+        # Collect artifacts from completed tasks.
+        completed_tasks = [
+            t
+            for t in self._runtime_state.plan.values()
+            if t.status == TaskStatus.COMPLETED and t.result is not None
+        ]
+        for task in completed_tasks:
+            if not task.result.artifacts:
+                continue
+            for ref in task.result.artifacts:
+                artifact_path = self._resolve_artifact_path(ref)
+                if artifact_path is None or not artifact_path.exists():
+                    continue
+
+                # Use the meta.json name, falling back to the ArtifactRef name.
+                meta = self._read_artifact_meta(artifact_path)
+                if meta and meta.get("name"):
+                    name = meta["name"]
+                elif ref.name:
+                    name = ref.name
+                else:
+                    name = artifact_path.name
+
+                # Skip if already handled by a supervisor declaration.
+                if name in declared_names:
+                    continue
+
+                dest_path = self._copy_to_output_dir(artifact_path, name, seen_names)
+                outputs.append(OutputFile(
+                    path=dest_path,
+                    name=name,
+                    mime_type=ref.mime_type,
+                    source="artifact",
+                    task_id=task.task_id,
+                    artifact_id=ref.artifact_id,
+                ))
+
+        return outputs
+
+    async def _write_declared_outputs(self) -> list[OutputFile]:
+        """Write supervisor-declared output files to the output directory.
+
+        The supervisor calls ``declare_output_file(task_id, filename)`` to mark
+        a completed task's result as a file. The source can be:
+        1. An artifact attached to the task (resolved to disk, copied with the
+           human-readable filename).
+        2. Inline ``detailed_output`` text (written directly).
+
+        Returns:
+            A list of :class:`OutputFile` records describing each written file.
+        """
+        if self.output_dir is None:
+            return []
+
+        outputs: list[OutputFile] = []
+        seen_names: dict[str, int] = {}
+
+        for task in self._runtime_state.plan.values():
+            file_decls = task.metadata.get("output_files")
+            if not isinstance(file_decls, list) or not file_decls:
+                continue
+            for decl in file_decls:
+                if not isinstance(decl, dict):
+                    continue
+                filename = decl.get("filename")
+                mime_type = decl.get("mime_type", "text/plain")
+                if not filename:
+                    continue
+
+                # Priority 1: use an artifact if one is attached to this task.
+                artifact_src: Path | None = None
+                if task.result and task.result.artifacts:
+                    for ref in task.result.artifacts:
+                        resolved = self._resolve_artifact_path(ref)
+                        if resolved and resolved.exists():
+                            artifact_src = resolved
+                            break
+
+                    if artifact_src:
+                        dest_path = self._write_to_output_dir(
+                            artifact_src, filename, seen_names
+                        )
+                        outputs.append(OutputFile(
+                            path=dest_path,
+                            name=filename,
+                            mime_type=mime_type,
+                            source="artifact",
+                            task_id=task.task_id,
+                        ))
+                        continue
+
+                # Priority 2: write inline detailed_output.
+                content = task.result.detailed_output if task.result else ""
+                if not content or not content.strip():
+                    logger.warning(
+                        f"Task {task.task_id} has no content for declared output "
+                        f"file '{filename}'. Skipping."
+                    )
+                    continue
+
+                dest_path = self._write_to_output_dir(
+                    content, filename, seen_names
+                )
+                outputs.append(OutputFile(
+                    path=dest_path,
+                    name=filename,
+                    mime_type=mime_type,
+                    source="workspace",
+                    task_id=task.task_id,
+                ))
+
+        return outputs
 
     @traced()
     async def run(self) -> PydanTaskRunResult:
@@ -1758,6 +2057,7 @@ Instructions:
         runtime_state = self._initialize_runtime_state(
             objective=self.objective, registry=self._capability_registry
         )
+        self._runtime_state = runtime_state
 
         self._apply_seed_plan(runtime_state)
 
@@ -1948,12 +2248,18 @@ Instructions:
             runtime_state.runtime_steps += 1
             step_count += 1
 
+        # Write supervisor-declared output files and export agent-produced artifacts.
+        declared_files = await self._write_declared_outputs()
+        artifact_files = await self._export_outputs()
+        output_files = declared_files + artifact_files
+
         return_result = PydanTaskRunResult(
             objective=self.objective,
             final_result=self._select_final_result(runtime_state),
             plan=runtime_state.plan,
             runtime_state=runtime_state,
             errors=errors,
+            output_files=output_files,
         )
 
         return return_result

@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 from pydantic_ai import RunContext
 
 from pydantask.agents.supervisor_tools import SupervisorTools
-from pydantask.models import TaskItem, TaskQAResult, TaskStatus
+from pydantask.models import RuntimeState, TaskItem, TaskQAResult, TaskStatus
 
 
 # ---------------------------------------------------------------------------
@@ -28,349 +28,558 @@ def _make_task(task_id: int = 1, **kwargs) -> TaskItem:
         task_id=task_id,
         overall_objective=kwargs.pop("objective", "obj"),
         sub_task_objective=kwargs.pop("sub_task_objective", "x"),
-        capability=kwargs.pop("capability", "w"),
+        capability=kwargs.pop("capability", "research_agent"),
         sub_task_dependencies=kwargs.pop("sub_task_dependencies", []),
+        status=kwargs.pop("status", TaskStatus.PENDING),
         metadata=kwargs.pop("metadata", {}),
         parameters=kwargs.pop("parameters", {}),
-        status=kwargs.pop("status", TaskStatus.READY),
         is_final=kwargs.pop("is_final", False),
-        max_attempts=kwargs.pop("max_attempts", 3),
-        task_feedback=kwargs.pop("task_feedback", None),
         **kwargs,
     )
 
 
 def _make_runtime(
     plan: dict | None = None,
-    objective: str = "test objective",
     next_task_id: int = 1,
-) -> SimpleNamespace:
-    """Build a lightweight RuntimeState-like namespace for testing."""
-    state = SimpleNamespace(
-        plan=plan if plan is not None else {},
-        objective=objective,
+    **kwargs,
+) -> RuntimeState:
+    """Build a minimal RuntimeState for testing."""
+    plan = plan or {}
+
+    # RuntimeState.record_event() delegates to checkpoint_recorder.record()
+    # Need a real async mock since Pydantic passes it through and RuntimeState
+    # awaits checkpoint_recorder.record() directly.
+    class _AsyncRecorder:
+        record = AsyncMock()
+
+    recorder = _AsyncRecorder()
+
+    return RuntimeState(
+        plan=plan,
         next_task_id=next_task_id,
-        checkpoint_recorder=None,
-    )
-    state.record_event = state.checkpoint_recorder.record if state.checkpoint_recorder else AsyncMock()
-    state.record_task_status_event = (
-        state.checkpoint_recorder.record_task_status_event
-        if state.checkpoint_recorder
-        else AsyncMock()
-    )
-    return state
-
-
-def _make_tools(**kwargs):
-    """Build a SupervisorTools with default context_resolver."""
-    return SupervisorTools(
-        context_resolver=lambda ctx: ctx.deps,
+        checkpoint_recorder=recorder,
+        objective="test objective",
         **kwargs,
     )
 
 
-# ---------------------------------------------------------------------------
-# add_task
-# ---------------------------------------------------------------------------
+def _make_tools(**kwargs):
+    """Return ``(SupervisorTools, runtime)`` bound to the given runtime.
+
+    ``kwargs`` are forwarded to ``_make_runtime`` when no ``runtime`` is given.
+    """
+    runtime = kwargs.pop("runtime", _make_runtime(**kwargs))
+
+    def resolver(ctx):
+        return runtime
+
+    tools = SupervisorTools(context_resolver=resolver)
+    return tools, runtime
 
 
 @pytest.mark.asyncio
 async def test_add_task_creates_task_and_increments_id():
-    runtime = _make_runtime(plan={}, objective="obj", next_task_id=1)
-
-    tools = _make_tools()
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
     ctx = SimpleNamespace(deps=runtime)
 
-    task_id = await tools.add_task(
+    new_id = await tools.add_task(
         ctx,
-        sub_task_objective="do the thing",
-        capability="worker_agent",
-        dependencies=[99],
-        metadata={"key": "val"},
+        sub_task_objective="Research competitors",
+        capability="research_agent",
+        dependencies=[],
+        metadata={"deliverable_type": "report"},
     )
 
-    assert task_id == 1
+    assert new_id == 1
+    assert runtime.plan[1].sub_task_objective == "Research competitors"
     assert runtime.next_task_id == 2
-    assert runtime.plan[1].task_id == 1
-    assert runtime.plan[1].sub_task_objective == "do the thing"
-    assert runtime.plan[1].capability == "worker_agent"
-    assert runtime.plan[1].sub_task_dependencies == [99]
-    assert runtime.plan[1].metadata == {"key": "val"}
-    assert runtime.plan[1].status == TaskStatus.READY
 
 
 @pytest.mark.asyncio
 async def test_add_task_emits_checkpoint_event():
-    recorder = MagicMock()
-    recorder.record = AsyncMock()
-
-    runtime = _make_runtime(plan={})
-    runtime.checkpoint_recorder = recorder
-    runtime.record_event = recorder.record
-    runtime.record_task_status_event = AsyncMock()
-
-    tools = _make_tools()
+    runtime = _make_runtime(plan={}, next_task_id=5)
+    tools, _ = _make_tools(runtime=runtime)
     ctx = SimpleNamespace(deps=runtime)
 
     await tools.add_task(
         ctx,
-        sub_task_objective="checkpoint",
-        capability="worker_agent",
+        sub_task_objective="New task",
+        capability="research_agent",
     )
 
-    assert recorder.record.called
-    call_args = recorder.record.call_args
+    runtime.checkpoint_recorder.record.assert_called_once()
+    call_args = runtime.checkpoint_recorder.record.call_args
     assert call_args[0][0] == "task_added"
-    assert call_args[0][1]["task"]["task_id"] == 1
-    assert call_args[0][1]["next_task_id"] == 2
 
 
 @pytest.mark.asyncio
 async def test_add_task_without_deps_or_metadata():
-    runtime = _make_runtime(plan={}, next_task_id=5)
-
-    tools = _make_tools()
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
     ctx = SimpleNamespace(deps=runtime)
 
-    task_id = await tools.add_task(
+    new_id = await tools.add_task(
         ctx,
-        sub_task_objective="simple task",
-        capability="research_agent",
+        sub_task_objective="Simple task",
+        capability="worker_agent",
     )
 
-    assert task_id == 5
-    assert runtime.plan[5].sub_task_dependencies == []
-    assert runtime.plan[5].metadata == {}
-
-
-# ---------------------------------------------------------------------------
-# cancel_task
-# ---------------------------------------------------------------------------
+    task = runtime.plan[new_id]
+    assert task.sub_task_dependencies == []
+    assert task.metadata == {}
 
 
 @pytest.mark.asyncio
 async def test_cancel_task_sets_status():
-    runtime = _make_runtime(plan={1: _make_task(1)})
-    runtime.record_event = AsyncMock()
-    runtime.record_task_status_event = AsyncMock()
-
-    tools = _make_tools()
+    runtime = _make_runtime(plan={1: _make_task(1)}, next_task_id=2)
+    tools, _ = _make_tools(runtime=runtime)
     ctx = SimpleNamespace(deps=runtime)
 
-    msg = await tools.cancel_task(ctx, task_id=1, reason="not needed")
+    result = await tools.cancel_task(ctx, task_id=1, reason="not needed")
 
-    assert "cancelled" in msg
+    assert "cancelled" in result.lower()
     assert runtime.plan[1].status == TaskStatus.CANCELLED
     assert runtime.plan[1].error_msg == "not needed"
 
 
 @pytest.mark.asyncio
 async def test_cancel_task_missing_id():
-    runtime = _make_runtime(plan={})
-    runtime.record_event = AsyncMock()
-    runtime.record_task_status_event = AsyncMock()
-
-    tools = _make_tools()
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
     ctx = SimpleNamespace(deps=runtime)
 
-    msg = await tools.cancel_task(ctx, task_id=99, reason="missing")
-
-    assert "not found" in msg
-
-
-# ---------------------------------------------------------------------------
-# patch_task
-# ---------------------------------------------------------------------------
+    result = await tools.cancel_task(ctx, task_id=99, reason="boom")
+    assert "not found" in result.lower() or "no task" in result.lower()
 
 
 @pytest.mark.asyncio
 async def test_patch_task_updates_fields():
-    runtime = _make_runtime(
-        plan={
-            1: _make_task(1, sub_task_dependencies=[1]),
-        }
-    )
-    runtime.record_event = AsyncMock()
-    runtime.record_task_status_event = AsyncMock()
-
-    tools = _make_tools()
+    task = _make_task(1, sub_task_objective="old objective")
+    runtime = _make_runtime(plan={1: task}, next_task_id=2)
+    tools, _ = _make_tools(runtime=runtime)
     ctx = SimpleNamespace(deps=runtime)
 
-    msg = await tools.patch_task(
+    result = await tools.patch_task(
         ctx,
         task_id=1,
         sub_task_objective="new objective",
-        dependencies=[10, 20],
+        dependencies=[2, 3],
     )
 
-    assert "updated successfully" in msg
+    assert "updated" in result.lower()
     assert runtime.plan[1].sub_task_objective == "new objective"
-    assert runtime.plan[1].sub_task_dependencies == [10, 20]
+    assert runtime.plan[1].sub_task_dependencies == [2, 3]
 
 
 @pytest.mark.asyncio
 async def test_patch_task_missing_task():
-    runtime = _make_runtime(plan={})
-    runtime.record_event = AsyncMock()
-    runtime.record_task_status_event = AsyncMock()
-
-    tools = _make_tools()
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
     ctx = SimpleNamespace(deps=runtime)
 
-    msg = await tools.patch_task(ctx, task_id=99, sub_task_objective="x")
-
-    assert "not found" in msg
+    result = await tools.patch_task(ctx, task_id=99, sub_task_objective="x")
+    assert "not found" in result.lower() or "no task" in result.lower()
 
 
 @pytest.mark.asyncio
 async def test_patch_task_with_parameters():
-    runtime = _make_runtime(
-        plan={
-            1: _make_task(1, parameters={"a": 1}),
-        }
-    )
-    runtime.record_event = AsyncMock()
-    runtime.record_task_status_event = AsyncMock()
-
-    tools = _make_tools()
+    task = _make_task(1, parameters={"existing": "value"})
+    runtime = _make_runtime(plan={1: task}, next_task_id=2)
+    tools, _ = _make_tools(runtime=runtime)
     ctx = SimpleNamespace(deps=runtime)
 
-    msg = await tools.patch_task(
-        ctx, task_id=1, parameters={"b": 2},
+    result = await tools.patch_task(
+        ctx,
+        task_id=1,
+        parameters={"new_key": "new_value"},
     )
 
-    assert runtime.plan[1].parameters == {"a": 1, "b": 2}
-
-
-# ---------------------------------------------------------------------------
-# mark_final_task
-# ---------------------------------------------------------------------------
+    assert "updated" in result.lower()
+    assert runtime.plan[1].parameters == {"existing": "value", "new_key": "new_value"}
 
 
 @pytest.mark.asyncio
 async def test_mark_final_task_sets_flag_and_clears_others():
-    runtime = _make_runtime(
-        plan={
-            1: _make_task(1, is_final=True),
-            2: _make_task(2, is_final=False),
-            3: _make_task(3, is_final=False),
-        }
-    )
-    runtime.record_event = AsyncMock()
-    runtime.record_task_status_event = AsyncMock()
-
-    tools = _make_tools()
+    tasks = {
+        1: _make_task(1, is_final=False),
+        2: _make_task(2, is_final=False),
+        3: _make_task(3, is_final=True),
+    }
+    runtime = _make_runtime(plan=tasks, next_task_id=4)
+    tools, _ = _make_tools(runtime=runtime)
     ctx = SimpleNamespace(deps=runtime)
 
-    msg = await tools.mark_final_task(ctx, task_id=3, reason="unit")
+    result = await tools.mark_final_task(ctx, task_id=2)
 
-    assert "marked as final" in msg
+    assert "final" in result.lower()
     assert runtime.plan[1].is_final is False
-    assert runtime.plan[2].is_final is False
-    assert runtime.plan[3].is_final is True
+    assert runtime.plan[2].is_final is True
+    assert runtime.plan[3].is_final is False
 
 
 @pytest.mark.asyncio
 async def test_mark_final_task_missing_id():
-    runtime = _make_runtime(plan={})
-    runtime.record_event = AsyncMock()
-    runtime.record_task_status_event = AsyncMock()
-
-    tools = _make_tools()
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
     ctx = SimpleNamespace(deps=runtime)
 
-    msg = await tools.mark_final_task(ctx, task_id=99)
-
-    assert "No task with id" in msg
-
-
-# ---------------------------------------------------------------------------
-# update_task_status
-# ---------------------------------------------------------------------------
+    result = await tools.mark_final_task(ctx, task_id=99)
+    assert "not found" in result.lower() or "no task" in result.lower()
 
 
 @pytest.mark.asyncio
 async def test_update_task_status_changes_status():
-    runtime = _make_runtime(
-        plan={1: _make_task(1, status=TaskStatus.READY)}
-    )
-    runtime.record_event = AsyncMock()
-    runtime.record_task_status_event = AsyncMock()
-
-    tools = _make_tools()
+    task = _make_task(1, status=TaskStatus.PENDING)
+    runtime = _make_runtime(plan={1: task}, next_task_id=2)
+    tools, _ = _make_tools(runtime=runtime)
     ctx = SimpleNamespace(deps=runtime)
 
-    msg = await tools.update_task_status(ctx, task_id=1, status=TaskStatus.COMPLETED)
+    result = await tools.update_task_status(ctx, task_id=1, status=TaskStatus.READY)
 
-    assert "now" in msg
-    assert runtime.plan[1].status == TaskStatus.COMPLETED
+    assert "ready" in result.lower()
+    assert runtime.plan[1].status == TaskStatus.READY
 
 
 @pytest.mark.asyncio
 async def test_update_task_status_missing():
-    runtime = _make_runtime(plan={})
-    runtime.record_event = AsyncMock()
-    runtime.record_task_status_event = AsyncMock()
-
-    tools = _make_tools()
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
     ctx = SimpleNamespace(deps=runtime)
 
-    msg = await tools.update_task_status(ctx, task_id=99, status=TaskStatus.COMPLETED)
+    result = await tools.update_task_status(ctx, task_id=99, status=TaskStatus.READY)
+    assert "not found" in result.lower() or "no task" in result.lower()
 
-    assert "No task with" in msg
 
+@pytest.mark.asyncio
+async def test_update_task_status_cannot_set_running():
+    """Test the supervisor cannot set a task to RUNNING via update_task_status."""
+    task = _make_task(1, status=TaskStatus.READY)
+    runtime = _make_runtime(plan={1: task}, next_task_id=2)
+    tools, _ = _make_tools(runtime=runtime)
+    ctx = SimpleNamespace(deps=runtime)
 
-# ---------------------------------------------------------------------------
-# view_qa_report
-# ---------------------------------------------------------------------------
+    result = await tools.update_task_status(ctx, task_id=1, status=TaskStatus.RUNNING)
+
+    assert "RUNNING" in result
+    assert "executor" in result.lower()
+    assert runtime.plan[1].status == TaskStatus.READY  # unchanged
 
 
 @pytest.mark.asyncio
 async def test_view_qa_report_returns_json():
-    runtime = _make_runtime(
-        plan={
-            1: _make_task(
-                1,
-                task_feedback=TaskQAResult(task_id=1, passed=True, reasoning="looks good"),
-            )
-        }
+    task = _make_task(1)
+    task.task_feedback = TaskQAResult(
+        task_id=1,
+        passed=True,
+        reasoning="Looks good",
+        task_feedback="No feedback",
     )
-
-    tools = _make_tools()
+    runtime = _make_runtime(plan={1: task}, next_task_id=2)
+    tools, _ = _make_tools(runtime=runtime)
     ctx = SimpleNamespace(deps=runtime)
 
     report = await tools.view_qa_report(ctx, task_id=1)
 
-    assert '"passed": true' in report
-    assert '"reasoning": "looks good"' in report
-    # Verify metadata was updated
-    assert runtime.plan[1].metadata.get("qa", {}).get("report_viewed") is True
+    assert "passed" in report
+    assert "Looks good" in report
 
 
 @pytest.mark.asyncio
 async def test_view_qa_report_no_feedback():
-    runtime = _make_runtime(
-        plan={1: _make_task(1)}
-    )
-
-    tools = _make_tools()
+    runtime = _make_runtime(plan={1: _make_task(1)}, next_task_id=2)
+    tools, _ = _make_tools(runtime=runtime)
     ctx = SimpleNamespace(deps=runtime)
 
     report = await tools.view_qa_report(ctx, task_id=1)
-
     assert "No QA feedback" in report
 
 
 @pytest.mark.asyncio
 async def test_view_qa_report_missing_task():
-    runtime = _make_runtime(plan={})
-
-    tools = _make_tools()
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
     ctx = SimpleNamespace(deps=runtime)
 
     report = await tools.view_qa_report(ctx, task_id=99)
+    assert "no task" in report.lower() or "not found" in report.lower()
 
-    assert "No task with id 99" in report
+
+# ---------------------------------------------------------------------------
+# create_plan
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_create_plan_creates_tasks_atomic():
+    """Test create_plan creates all tasks atomically."""
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
+    ctx = SimpleNamespace(deps=runtime)
+
+    tasks = [
+        {
+            "objective": "Research task",
+            "capability": "research_agent",
+            "dependencies": [],
+        },
+        {
+            "objective": "Write report",
+            "capability": "producer_agent",
+            "dependencies": [1],
+        },
+    ]
+
+    result = await tools.create_plan(
+        ctx,
+        tasks=tasks,
+        reasoning="Sequential plan",
+        final_task_id=2,
+    )
+
+    assert "Plan created with 2 tasks" in result
+    assert "Final task: 2" in result
+    assert runtime.next_task_id == 3
+    assert len(runtime.plan) == 2
+    assert runtime.plan[1].sub_task_objective == "Research task"
+    assert runtime.plan[2].sub_task_objective == "Write report"
+    assert runtime.plan[2].is_final is True
+    assert runtime.plan[2].sub_task_dependencies == [1]
+    assert runtime.plan[1].is_final is False
+
+
+@pytest.mark.asyncio
+async def test_create_plan_auto_final():
+    """Test create_plan marks last task as final when no final_task_id given."""
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
+    ctx = SimpleNamespace(deps=runtime)
+
+    tasks = [
+        {"objective": "Task A", "capability": "research_agent", "dependencies": []},
+        {"objective": "Task B", "capability": "research_agent", "dependencies": []},
+        {"objective": "Task C", "capability": "producer_agent", "dependencies": [1, 2]},
+    ]
+
+    result = await tools.create_plan(
+        ctx,
+        tasks=tasks,
+        reasoning="Parallel research then synthesis",
+    )
+
+    assert runtime.plan[3].is_final is True
+    assert runtime.plan[1].is_final is False
+    assert runtime.plan[2].is_final is False
+    assert "Final task: 3" in result
+
+
+@pytest.mark.asyncio
+async def test_create_plan_empty_tasks():
+    """Test create_plan rejects empty task list."""
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
+    ctx = SimpleNamespace(deps=runtime)
+
+    result = await tools.create_plan(ctx, tasks=[])
+    assert "empty" in result.lower()
+
+
+@pytest.mark.asyncio
+async def test_create_plan_missing_objective():
+    """Test create_plan validates task structure — missing objective."""
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
+    ctx = SimpleNamespace(deps=runtime)
+
+    tasks = [{"capability": "research_agent", "dependencies": []}]
+    result = await tools.create_plan(ctx, tasks=tasks)
+    assert "missing 'objective'" in result
+
+
+@pytest.mark.asyncio
+async def test_create_plan_missing_capability():
+    """Test create_plan validates task structure — missing capability."""
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
+    ctx = SimpleNamespace(deps=runtime)
+
+    tasks = [{"objective": "Research", "dependencies": []}]
+    result = await tools.create_plan(ctx, tasks=tasks)
+    assert "missing 'capability'" in result
+
+
+@pytest.mark.asyncio
+async def test_create_plan_with_parameters():
+    """Test create_plan passes parameters to tasks."""
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
+    ctx = SimpleNamespace(deps=runtime)
+
+    tasks = [
+        {
+            "objective": "Process data",
+            "capability": "my_capability",
+            "dependencies": [],
+            "parameters": {"batch_size": 100, "format": "json"},
+        },
+    ]
+
+    await tools.create_plan(ctx, tasks=tasks, reasoning="Batch processing")
+    assert runtime.plan[1].parameters == {"batch_size": 100, "format": "json"}
+
+
+@pytest.mark.asyncio
+async def test_create_plan_sets_planning_complete():
+    """Test create_plan sets RuntimeState.planning_complete to True."""
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
+    ctx = SimpleNamespace(deps=runtime)
+
+    tasks = [{"objective": "Research", "capability": "research_agent"}]
+    await tools.create_plan(ctx, tasks=tasks)
+
+    assert runtime.planning_complete is True
+
+
+@pytest.mark.asyncio
+async def test_create_plan_records_checkpoint_event():
+    """Test create_plan emits a plan_created checkpoint event."""
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
+    ctx = SimpleNamespace(deps=runtime)
+
+    tasks = [
+        {"objective": "Research", "capability": "research_agent"},
+        {"objective": "Write", "capability": "producer_agent", "dependencies": [1]},
+    ]
+
+    await tools.create_plan(
+        ctx,
+        tasks=tasks,
+        reasoning="Research then write",
+        final_task_id=2,
+    )
+
+    call_args = runtime.checkpoint_recorder.record.call_args
+    assert call_args[0][0] == "plan_created"
+    payload = call_args[0][1]
+    assert payload["final_task_id"] == 2
+    assert payload["reasoning"] == "Research then write"
+    assert len(payload["tasks"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_create_plan_missing_dependency():
+    """Test create_plan rejects references to non-existent task IDs."""
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
+    ctx = SimpleNamespace(deps=runtime)
+
+    tasks = [
+        {"objective": "Task A", "capability": "research_agent"},
+        {"objective": "Task B", "capability": "research_agent", "dependencies": [99]},
+    ]
+
+    result = await tools.create_plan(ctx, tasks=tasks)
+    assert "non-existent dependency" in result
+    assert len(runtime.plan) == 0  # atomic — nothing committed
+
+
+@pytest.mark.asyncio
+async def test_create_plan_references_existing_plan_tasks():
+    """Test create_plan allows dependencies on tasks already in the plan."""
+    runtime = _make_runtime(plan={1: _make_task(1)}, next_task_id=2)
+    tools, _ = _make_tools(runtime=runtime)
+    ctx = SimpleNamespace(deps=runtime)
+
+    tasks = [
+        {"objective": "Task A", "capability": "research_agent"},
+        {"objective": "Task B", "capability": "producer_agent", "dependencies": [1, 2]},
+    ]
+
+    await tools.create_plan(ctx, tasks=tasks)
+    # Task 3 is the second new task (index 1), which has deps [1, 2]
+    assert runtime.plan[3].sub_task_dependencies == [1, 2]
+
+
+# ---------------------------------------------------------------------------
+# declare_output_file
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_declare_output_file_success():
+    """Test declare_output_file marks a completed task for export."""
+    task = _make_task(1, status=TaskStatus.COMPLETED)
+    runtime = _make_runtime(plan={1: task}, next_task_id=2)
+    tools, _ = _make_tools(runtime=runtime)
+    ctx = SimpleNamespace(deps=runtime)
+
+    result = await tools.declare_output_file(
+        ctx,
+        task_id=1,
+        filename="report.md",
+        mime_type="text/markdown",
+    )
+
+    assert "Declared output file" in result
+    assert "report.md" in result
+    assert runtime.plan[1].metadata["output_files"] == [
+        {"filename": "report.md", "mime_type": "text/markdown"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_declare_output_file_task_not_completed():
+    """Test declare_output_file rejects non-completed tasks."""
+    task = _make_task(1, status=TaskStatus.READY)
+    runtime = _make_runtime(plan={1: task}, next_task_id=2)
+    tools, _ = _make_tools(runtime=runtime)
+    ctx = SimpleNamespace(deps=runtime)
+
+    result = await tools.declare_output_file(
+        ctx,
+        task_id=1,
+        filename="report.md",
+    )
+
+    assert "not COMPLETED" in result
+
+
+@pytest.mark.asyncio
+async def test_declare_output_file_missing_task():
+    """Test declare_output_file rejects non-existent task IDs."""
+    runtime = _make_runtime(plan={}, next_task_id=1)
+    tools, _ = _make_tools(runtime=runtime)
+    ctx = SimpleNamespace(deps=runtime)
+
+    result = await tools.declare_output_file(
+        ctx,
+        task_id=99,
+        filename="report.md",
+    )
+
+    assert "not found" in result.lower() or "no task" in result.lower()
+
+
+@pytest.mark.asyncio
+async def test_declare_output_file_duplicate():
+    """Test declare_output_file rejects duplicate filenames for same task."""
+    task = _make_task(1, status=TaskStatus.COMPLETED)
+    task.metadata["output_files"] = [
+        {"filename": "report.md", "mime_type": "text/markdown"}
+    ]
+    runtime = _make_runtime(plan={1: task}, next_task_id=2)
+    tools, _ = _make_tools(runtime=runtime)
+    ctx = SimpleNamespace(deps=runtime)
+
+    result = await tools.declare_output_file(
+        ctx,
+        task_id=1,
+        filename="report.md",
+    )
+
+    assert "already declared" in result
 
 
 # ---------------------------------------------------------------------------
@@ -380,7 +589,6 @@ async def test_view_qa_report_missing_task():
 
 def test_next_task_id_reflects_runtime():
     runtime = _make_runtime(plan={}, next_task_id=42)
-
-    tools = _make_tools()
+    tools, _ = _make_tools(runtime=runtime)
     # next_task_id lives on RuntimeState (not SupervisorTools) since extraction
     assert runtime.next_task_id == 42

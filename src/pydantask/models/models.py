@@ -193,6 +193,34 @@ class ArtifactRef(BaseModel):
     )
 
 
+class OutputFile(BaseModel):
+    """Record of a file produced and exported from a PydanTask run.
+
+    Attributes:
+        path: Absolute filesystem path in the output directory.
+        name: Human-friendly filename.
+        mime_type: MIME type of the file content.
+        source: Where the file originated — "artifact" (from the artifact store)
+            or "workspace" (from the default tools workspace directory).
+        task_id: The task that produced this file.
+        artifact_id: Content-addressed artifact ID, if source is "artifact".
+    """
+
+    path: str = Field(description="Absolute filesystem path to the exported file.")
+    name: str = Field(description="Human-friendly filename for the file.")
+    mime_type: str = Field(default="text/plain", description="MIME type of the file.")
+    source: Literal["artifact", "workspace"] = Field(
+        description="Where the file came from: 'artifact' or 'workspace'."
+    )
+    task_id: int = Field(
+        default=-1, description="Task that created this file."
+    )
+    artifact_id: Optional[str] = Field(
+        default=None,
+        description="Content-addressed artifact ID if source is 'artifact'.",
+    )
+
+
 class TaskResult(BaseModel):
     """Canonical result type for any sub-task executed by PydanTask.
 
@@ -463,6 +491,10 @@ class RuntimeState(BaseModel):
         ),
         default_factory=dict,
     )
+    planning_complete: bool = Field(
+        description="Flag indicating planning phase is complete.",
+        default=False,
+    )
     checkpoint_recorder: Any | None = Field(
         default=None,
         description="Optional recorder used for event-sourced checkpointing.",
@@ -623,6 +655,10 @@ class PydanTaskRunResult(BaseModel):
     errors: list[str] = Field(
         default_factory=list,
         description="Any top-level errors or important warnings.",
+    )
+    output_files: list[OutputFile] = Field(
+        default_factory=list,
+        description="Files exported to the output directory, if output_dir was configured.",
     )
 
 

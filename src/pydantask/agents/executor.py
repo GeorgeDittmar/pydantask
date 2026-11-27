@@ -511,7 +511,9 @@ Error that triggered recovery (for debugging only):
         if isinstance(step.parameters, dict):
             _feedback_for_agent = step.parameters.get("supervisor_feedback")
 
-        #TODO: rethink this whole approach now that pydantask is attempting to be more general purpose, 
+        #TODO: rethink this whole approach now that pydantask is attempting to be more general purpose
+        # Options are to keep this as a default agent thats just available like the supervisor and critic agents OR make it be something that 
+        # the users have to provide if they want to synthesize. Having this be almost like a primative, could be useful.
         if step.capability == "producer_agent":
             objective = self._get_objective()
 

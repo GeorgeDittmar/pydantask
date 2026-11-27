@@ -1,62 +1,42 @@
-from pydantask.models import Plan, TaskItem, CapabilityDescription
+from __future__ import annotations
+
 from pydantask.agents import PydanTask
-from pydantask.capabilities.runner_v2 import as_runner
 from dotenv import load_dotenv, find_dotenv
-from pprint import pprint
 from pathlib import Path
 import asyncio
 
 load_dotenv(find_dotenv())
 
-checkpoint_dir = Path("_checkpoint") / "jev_test"
+checkpoint_dir = Path("_checkpoint") / "Jev_research_code_latest"
+output_dir = Path("Jev_research_code_latest")
 
-async def write_to_file(content:str, filename:str) -> str:
-
-    with open(f"tmp/{filename}", "w") as f:
-        f.write(content)
-
-    return f"{filename} was written to disk at location tmp/{filename}"
-
-async def read_from_file(filename:str) -> str:
-    with open(f"tmp/{filename}", "r") as f:
-        return f.read()
-
-writing_capability = CapabilityDescription(name="write_to_file",
-                                           description="Tool to write content to a file on disk. Use when there is output needing to be saved for a subtask, or a final output.",
-                                           tool_func=as_runner(write_to_file))
-
-reading_capability = CapabilityDescription(name="read_from_file",
-                                           description="Tool to read the contents of a text file on disk. Use this when something needs to be loaded or read for a task.",
-                                           tool_func=as_runner(read_from_file))
 da = PydanTask(
-    # Simple task to verify the extraction pipeline:
-    # Create a haiku about autumn leaves, save it, then translate to French.
-    # "Calculate the sum of all prime numbers less than 100. Write the list of those primes to primes.txt. Then add up the squares of each of those primes and write that total sum to prime_squares_total.txt.",
-    "I need a report on the new JEV System One model fronm TypeSafe AI that just dropped. I want to know how it works at a high level, how its trained using RLCD (reinforcement learning for calibrated decisions), and any way to emulate using current LLMs. Write teh document and sources to a markdown format.",
-    model="local",
+    "Research and write a report on what the JEV system one model is, how decision models work and how to train. Then take the results of the research and use it to build an example python script of training a decision model like JEV. The code example should be in its own trainer.py file, with clear comments and clean code. There should also be a README.md file associated with the python file on how to run.",
+    # "Write up a survey of Agentic Memory architectures for Self adapting AI assistants. I want clear worked examples of how memory can work, how it can evovle with an agent over time, and basic implementation details.  The report needs to be in markdown with full citations so that the results can be verified. Be sure to make the report clear, succinct, and show concepts from basic to advanced agentic memory architectures.",
+    model="gpt-oss-120",
     trace=True,
-    max_steps=10,
+    max_steps=15,
     default_capabilities_enabled=True,
-    # capabilities=[writing_capability, reading_capability],
+    output_dir=output_dir,
     checkpoint=True,
     checkpoint_dir=checkpoint_dir,
-    resume_from_checkpoint=True
 )
 
 result = asyncio.run(da.run())
 
-print(f"Checkpoint events saved to: {da.checkpoint_path}")
+print(f"\nCheckpoint events saved to: {da.checkpoint_path}")
 
-# pprint(result.model_dump())
-# Write JSON data to a file
+# Print summary of exported output files.
+if result.output_files:
+    print(f"\n{'='*60}")
+    print(f"Exported {len(result.output_files)} file(s) to {output_dir}:")
+    print(f"{'='*60}")
+    for of in result.output_files:
+        print(f"  [{of.source:>8}] {of.name}  (task {of.task_id}) -> {of.path}")
+        print(f"           mime: {of.mime_type}")
+else:
+    print("\nNo files were exported. The supervisor needs to use declare_output_file() or agents must use put_artifact().")
 
-with open("jev_4.json", "w", encoding="utf-8") as json_file:
-    json_file.write(result.model_dump_json(indent=2))
-
+# Also print the final result text to console.
 final_output = result.final_result.detailed_output if result.final_result else ""
-with open("jev_report_4.md", "w", encoding="utf-8") as f:
-    f.write(final_output)
-
-final_output = result.final_result.detailed_output if result.final_result else ""
-
-pprint(final_output or "<no final result>")
+print(f"\n{final_output or '<no final result>'}")

@@ -30,87 +30,170 @@
 src/
 ├── pydantask/
 │   ├── agents/
-│   │   ├── agent.py          # PydanTask (~2700 lines, core orchestrator)
-│   │   ├── spec.py           # AgentSpec classes (SupervisorSpec, ResearcherSpec, etc.)
-│   │   ├── utils.py          # Spec utilities
-│   │   └── factory.py        # Agent factory (minimal)
+│   │   ├── agent.py              # PydanTask orchestrator (~2316 lines)
+│   │   ├── executor.py           # TaskExecutor — concurrent scheduling + single-task execution
+│   │   ├── supervisor_tools.py   # SupervisorTools — DAG mutation tool factories
+│   │   ├── critic_handler.py     # CriticHandler — QA result status transitions
+│   │   ├── scheduler.py          # Scheduler — deterministic DAG state normalization
+│   │   ├── factory.py            # Agent factory (minimal)
+│   │   ├── prebuilt.py           # Placeholder (empty)
+│   │   └── utils.py              # Agent utilities
 │   ├── capabilities/
-│   │   ├── runner_v2.py      # CapabilityRunner protocol + signature injection
-│   │   ├── runner.py         # Legacy runner (empty stub)
-│   │   └── introspection.py  # callable_input_schema, unwrap_callable
-│   ├── capability/           # Legacy (minimal)
-│   ├── capability.py         # Legacy alias
+│   │   ├── runner_v2.py          # CapabilityRunner protocol + signature injection (enhanced)
+│   │   ├── runner.py             # Legacy runner (simplified, no signature injection)
+│   │   ├── introspection.py      # callable_input_schema, unwrap_callable, format_callable_inputs_for_prompt
+│   │   └── results.py            # ok_result(), error_result() helper builders
+│   ├── capability/               # Legacy (minimal)
+│   │   └── __init__.py           # Empty
+│   ├── capability.py             # Legacy alias
 │   ├── manager/
-│   │   ├── TaskManager.py    # TaskManager (minimal stub)
-│   │   └── checkpointer.py   # CheckpointEvent, CheckpointRecorder
+│   │   ├── TaskManager.py        # TaskManager (minimal stub)
+│   │   ├── __init__.py
+│   │   └── checkpointer.py       # CheckpointEvent, CheckpointRecorder
 │   ├── memory/
-│   │   ├── core.py           # MemoryLayer (SQLite-backed)
-│   │   ├── schemas.py        # MemoryItem, Fact, SCHEMA_SQL
-│   │   ├── embedder.py       # Hash/transformers embedding
-│   │   └── tools.py          # ToolDef registry for memory tools
+│   │   ├── __init__.py           # Exports MemoryLayer
+│   │   ├── core.py               # MemoryLayer (SQLite-backed)
+│   │   ├── schemas.py            # MemoryItem, Fact, SCHEMA_SQL
+│   │   ├── embedder.py           # Hash/transformers embedding
+│   │   └── tools.py              # ToolDef registry for memory tools
 │   ├── models/
-│   │   └── models.py         # All core data models (~730 lines)
+│   │   ├── __init__.py           # Explicit exports (19 models)
+│   │   └── models.py             # All core data models (~807 lines)
 │   ├── observe/
-│   │   └── tracing.py        # Multi-backend tracing
+│   │   ├── __init__.py
+│   │   └── tracing.py            # Multi-backend tracing
 │   ├── prompts/
-│   │   ├── prompts.py        # Legacy prompts
-│   │   └── prompts_v2.py     # Current prompts (~900 lines)
-│   ├── skills/               # Skill stubs (empty)
-│   ├── specs/                # Spec stubs (empty)
+│   │   ├── __init__.py
+│   │   ├── prompts.py            # Legacy prompts (~577 lines)
+│   │   └── prompts_v2.py         # Current prompts (~750 lines)
+│   ├── skills/                   # Skill stubs
+│   │   ├── __init__.py
+│   │   ├── coding/__init__.py
+│   │   └── research/__init__.py
+│   ├── specs/                    # Spec stubs
+│   │   ├── __init__.py
+│   │   └── base.py               # Empty
 │   ├── tools/
-│   │   ├── default_tools.py  # Core tools (think, scratch, file, fetch)
-│   │   ├── artifact_tools.py # Content-addressed artifact store
-│   │   └── memory_tools.py   # Knowledge store tools
+│   │   ├── __init__.py
+│   │   ├── default_tools.py      # Core tools (think, scratch, file, fetch)
+│   │   ├── artifact_tools.py     # Content-addressed artifact store
+│   │   └── memory_tools.py       # Knowledge store tools
+│   ├── backend/                  # Placeholder (empty)
+│   │   └── __init__.py
 │   ├── workflow/
-│   │   └── yaml.py           # YAML workflow import & DAG validation
+│   │   └── yaml.py               # YAML workflow import & DAG validation
+│   ├── example_usage.py          # Example usage snippet
 │   └── __init__.py
-├── example.py                # Example usage
-└── tmp/                      # Temp files
+├── example.py                    # Example usage
+├── test.py
+└── tmp/                          # Temp files
 test/
-├── test_agent.py             # Agent tests
+├── test_agent.py                 # Agent tests
 ├── test_default_tools_filesystem.py
 ├── test_fetch_url_content_tool.py
 └── test_workflow_yaml.py
-docs/                         # MkDocs documentation
-examples/                     # Example projects
+docs/                             # MkDocs documentation
+examples/                         # Example projects
 ```
 
 ---
 
 ## High-Level Architecture
 
-Pydantask is a **supervisor-driven multi-agent orchestrator** that manages a dynamic task DAG (directed acyclic graph). A `PydanTask` instance coordinates four built-in capability nodes over shared mutable state:
+Pydantask is a **supervisor-driven multi-agent orchestrator** that manages a dynamic task DAG (directed acyclic graph). A `PydanTask` instance coordinates four built-in capability nodes over shared mutable state.
+
+The orchestrator is structured as a **composition of extracted sub-components** rather than a monolithic class:
 
 ```
-┌─────────────────────────────────────────────────────┐
-│                    PydanTask                         │
-│                                                      │
-│  ┌──────────┐    ┌──────────┐    ┌──────────┐       │
-│  │ Supervisor│───▶│ Researcher│    │ Producer │       │
-│  │  (DAG    │    │ (Web     │    │ (Synthes │       │
-│  │  Architect)│   │  Search) │    │  iser)   │       │
-│  └──────────┘    └──────────┘    └──────────┘       │
-│       ▲                  │                  │        │
-│       └───────┐          ▼                  │        │
-│               ▼                               │        │
-│         ┌──────────┐                           │        │
-│         │  Critic  │◀────── (evaluates every  │        │
-│         │  (QA)    │        node output)    │        │
-│         └──────────┘                           │        │
-└─────────────────────────────────────────────────────┘
-         │
-         ▼
-┌─────────────────────┐
-│  RuntimeState       │  ← shared mutable context
-│  - plan             │    (dict[int, TaskItem])
-│  - objective        │
-│  - capability_reg   │
-│  - document_store   │
-│  - knowledge_store  │
-└─────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────┐
+│                         PydanTask                                        │
+│                                                                          │
+│  ┌──────────────────┐  ┌──────────────┐  ┌────────────┐  ┌───────────┐ │
+│  │ SupervisorTools  │  │ TaskExecutor │  │ Scheduler  │  │CriticHandl│ │
+│  │  (DAG mutation)  │  │(execution)   │  │ (determin- │  │ er (QA)  │ │
+│  │                  │  │              │  │  istc)     │  │           │ │
+│  │  add_task        │  │ execute      │  │ scheduler_ │  │ handle_   │ │
+│  │  patch_task      │  │ execute_ready│  │ pass       │  │ critic_   │ │
+│  │  cancel_task     │  │ _tasks       │  │ select_    │  │ result    │ │
+│  │  mark_final_task │  │              │  │ final_     │  │           │ │
+│  │  declare_output_ │  │              │  │ result     │  │           │ │
+│  │  file            │  │              │  │            │  │           │ │
+│  │  view_qa_report  │  │              │  │            │  │           │ │
+│  │  update_task_    │  │              │  │            │  │           │ │
+│  │  status          │  │              │  │            │  │           │ │
+│  └────────┬─────────┘  └──────┬───────┘  └─────┬──────┘  └─────┬─────┘ │
+│           │                   │                 │               │        │
+│           └───────────────────┴─────────────────┴───────────────┘        │
+│                                     │                                    │
+│                                     ▼                                    │
+│  ┌──────────────────────────────────────────────────────────────────┐    │
+│  │                    Sub-Agent Pool                                │    │
+│  │                                                                  │    │
+│  │  ┌──────────────┐   ┌──────────────┐   ┌──────────────┐        │    │
+│  │  │  Supervisor  │   │  Researcher  │   │   Producer   │        │    │
+│  │  │  (DAG        │──▶│  (Web        │   │  (Synthesis) │        │    │
+│  │  │   Architect) │   │   Search)    │   │              │        │    │
+│  │  └──────────────┘   └──────────────┘   └──────────────┘        │    │
+│  │        ▲                        │                        │     │    │
+│  │        │                        ▼                        │     │    │
+│  │        │             ┌──────────────┐                     │     │    │
+│  │        │             │    Critic    │◀── (evaluates each  │     │    │
+│  │        │             │    (QA)      │    task result)    │     │    │
+│  │        │             └──────────────┘                     │     │    │
+│  │        └─────────────────────┬────────────────────────────┘     │    │
+│  └──────────────────────────────┼──────────────────────────────────┘    │
+│                                 │                                       │
+│                                 ▼                                       │
+│  ┌──────────────────────────────────────────────────────────────┐       │
+│  │  RuntimeState                                                │       │
+│  │  - plan (dict[int, TaskItem])                                │       │
+│  │  - objective                                                 │       │
+│  │  - capability_registry                                       │       │
+│  │  - document_store, knowledge_store                           │       │
+│  │  - plan_lock (asyncio.Lock)                                  │       │
+│  │  - checkpoint_recorder                                       │       │
+│  │  - next_task_id, runtime_steps, tokens_used                  │       │
+│  └──────────────────────────────────────────────────────────────┘       │
+└──────────────────────────────────────────────────────────────────────────┘
 ```
 
 The supervisor incrementally builds/patches the DAG. Ready tasks execute in parallel via `asyncio.TaskGroup`. Each task result flows through a critic for QA before the supervisor decides the next cycle.
+
+### Single-Commit Planning with `create_plan`
+
+Instead of calling `add_task()` repeatedly, the supervisor can now use `create_plan()` to commit a complete DAG atomically:
+
+```python
+await create_plan(
+    tasks=[
+        {
+            "objective": "Research topic",
+            "capability": "research_agent",
+            "dependencies": [],
+        },
+        {
+            "objective": "Write report",
+            "capability": "producer_agent",
+            "dependencies": [1],
+        },
+    ],
+    reasoning="Research must complete before synthesis",
+    final_task_id=2,
+)
+```
+
+This tool validates the plan before committing:
+- No cycles in dependencies
+- All task IDs are unique
+- All referenced dependencies exist in the plan
+- Exactly one task is marked as final (if `final_task_id` is provided)
+
+After `create_plan()` is called, `RuntimeState.planning_complete` is set to `True`. The supervisor then switches to orchestration mode where repair tools take priority:
+1. `patch_task` — Fix failed tasks by refining objectives
+2. `cancel_task` — Remove unworkable tasks; patch downstream to redirect deps
+3. `add_task` — Only for genuinely new tasks not in the original plan (emergent needs)
+
+The bootstrap prompt encourages `create_plan()` over incremental `add_task()` calls.
 
 ## Entry Point & Quickstart
 
@@ -121,15 +204,31 @@ import asyncio
 async def main():
     orchestrator = PydanTask(
         objective="Your goal here",
-        model="openai:gpt-4.1-mini",  # or "anthropic:..." or Model instance
-        max_steps=10,
+        model="gpt-5.2",                   # or "openai:...", "anthropic:...", or Model instance
+        max_steps=20,
+        max_steps_no_progress=5,
+        default_capabilities_enabled=True,  # Enables research/worker/producer agents
         trace=False,
         checkpoint=False,
+        checkpoint_dir=None,                # Optional; auto-created under _checkpoint/ if omitted
+        resume_from_checkpoint=False,
+        verbose_logging=False,
+        output_dir=None,                    # Optional; exports artifacts to this directory
+        supervisor_context=None,            # Optional domain context injected into supervisor prompt
+        critic_context=None,                # Optional domain context injected into critic prompt
     )
-    result = await agent.run()
+    result = await orchestrator.run()
     print(result.final_result.detailed_output if result.final_result else result.errors)
 
 asyncio.run(main())
+```
+
+Async context manager support:
+
+```python
+async with PydanTask(objective="...") as orchestrator:
+    result = await orchestrator.run()
+# aclose() is called automatically, flushing tracing and closing HTTP client
 ```
 
 Environment:
@@ -138,80 +237,155 @@ Environment:
 
 ## Core Data Models
 
-All in `src/pydantask/models/models.py`.
+All in `src/pydantask/models/models.py` (~807 lines), exported via `src/pydantask/models/__init__.py`.
+
+### Task Lifecycle
 
 | Model | Purpose |
 |---|---|
-| `Plan` | Planner output: `reasoning_steps` + `list[TaskItem]`. Converted into `RuntimeState.plan`. |
-| `TaskItem` | One sub-task in the DAG. Key fields: `task_id`, `objective`, `capability`, `dependencies`, `status`, `result`, `is_final`, `attempt_count`/`max_attempts`. |
-| `TaskResult` | Canonical output from any worker. Fields: `task_id`, `status`, `summary`, `detailed_output`, `sources`, `artifacts`, `data`, `error_msg`, `metadata`. |
-| `TaskQAResult` | Critic evaluation: `task_id`, `reasoning`, `passed`, `task_feedback`. |
 | `TaskStatus` | Enum: `PENDING` → `READY` → `RUNNING` → `NEEDS_REVIEW` → `COMPLETED` / `RERUN` / `FAILED` / `ERRORED` / `CANCELLED`. |
-| `RuntimeState` | Shared mutable state passed between agents. Holds `plan`, `objective`, `capability_registry`, `document_store`, `knowledge_store`, `runtime_steps`, `tokens_used`. |
+| `TaskItem` | One sub-task in the DAG. Tracks `task_id`, `overall_objective`, `sub_task_objective`, `capability`, `status`, `result`, `is_final`, `attempt_count`/`max_attempts`, `parameters`, `task_feedback`, `iteration_history`, `metadata`, `time_scope`. Has `latest_output` property. |
+| `TaskResult` | Canonical output from any worker. Fields: `task_id`, `status`, `summary`, `detailed_output` (inline for ≤16KB, `artifact://` pointer for larger), `notes`, `sources` (list of `SourceRef`), `artifacts` (list of `ArtifactRef`), `data`, `error_msg`, `metadata`. |
+| `TaskQAResult` | Critic evaluation: `task_id`, `reasoning`, `passed`, `task_feedback`. |
 | `SupervisorDecision` | Output of the supervisor: `reasoning`, `tasks_to_execute`, `feedback_to_subagents`, `all_tasks_completed`. |
-| `CapabilityDescription` | Metadata + implementation for a capability node. Fields: `name`, `description`, `tool_func`, `input_schema`. |
-| `PydanTaskRunResult` | Return type of `PydanTask.run()`: wraps `final_result`, `plan`, `runtime_state`, `errors`. |
-| `SourceRef` / `ArtifactRef` / `KnowledgeRecord` | Structured references for citations, stored files, and knowledge artifacts. |
-| `WorkflowYamlConfig` / `WorkflowTaskConfig` | Strict user-facing YAML schema for pre-defined DAGs. |
+| `Plan` | Planner output: `reasoning_steps` + `list[TaskItem]`. |
+| `TaskRunDeps` | Runtime context passed to sub-agents: `runtime_state` + `task`. |
+
+### Runtime & Infrastructure
+
+| Model | Purpose |
+|---|---|
+| `RuntimeState` | Shared mutable state passed between agents. Holds `plan`, `objective`, `capability_registry`, `completed_steps`, `next_task_id`, `runtime_steps`, `tokens_used`, `task_queue`, `knowledge_store`, `document_store`, `plan_lock`, `checkpoint_recorder`, `planning_complete`. Includes delegation methods `record_event()` and `record_task_status_event()`. `planning_complete` indicates whether planning phase is done (set by `create_plan`). |
+| `CapabilityDescription` | Metadata + implementation for a capability node. Fields: `name`, `description`, `tool_func`, `input_schema` (optional Pydantic model class). |
+| `PydanTaskRunResult` | Return type of `PydanTask.run()`: wraps `objective`, `final_result`, `plan`, `runtime_state`, `errors`, `output_files`. |
+| `OutputFile` | Record of a file exported from a run. Fields: `path`, `name`, `mime_type`, `source` ("artifact" or "workspace"), `task_id`, `artifact_id`. |
+
+### References
+
+| Model | Purpose |
+|---|---|
+| `SourceRef` | Structured citation with `id`, `kind`, `title`, `url`, `path`, `snippet`, `accessed_at`, `metadata`. |
+| `ArtifactRef` | Content-addressed reference to stored artifact with `artifact_id` (sha256), `uri`, `name`, `mime_type`, `size_bytes`, `sha256`, `created_at`, `preview`. |
+| `KnowledgeRecord` | Logical record of a knowledge artifact with `id`, `path`, `task_ids`, `summary`, `source_task_ids`, `created_at`, `metadata`. |
+
+### Planning & Configuration
+
+| Model | Purpose |
+|---|---|
+| `SubAgentInstruction` | Helper for passing structured instructions to sub-agents. |
+| `TaskSpec` | Specification for a planned task (researcher/writer/synthesizer). |
+| `WorkflowTaskConfig` | Strict YAML task config (extra="forbid") — converts to `TaskItem`. |
+| `WorkflowYamlConfig` | Top-level YAML config with objective + ordered tasks list. Converts to `Plan`. |
+| `TracingBackend` | Enum: `LANGFUSE`, `LOGFIRE`, `LANGSMITH`, `NONE`. |
 
 ## The PydanTask Orchestrator
 
-`src/pydantask/agents/agent.py` (~2700 lines). This is the single most important file.
+`src/pydantask/agents/agent.py` (~2316 lines). The orchestrator composes four extracted sub-components:
 
 ### Constructor (`__init__`)
 
 Initializes:
-1. **Model** — resolves provider-prefixed strings (`"openai:..."`, `"anthropic:..."`) or accepts a `pydantic_ai.Model` instance. Wraps the HTTP client with `AsyncTenacityTransport` for retry on rate limits/transient errors.
-2. **Supervisor agent** (`_supervisor_agent`) — `pydantic_ai.Agent` with `output_type=SupervisorDecision`. Tools: `add_task`, `patch_task`, `cancel_task`, `mark_final_task`, `update_task_status`, `view_qa_report`, `think_tool`, `get_current_datetime`.
-3. **Researcher agent** (`_researcher_agent`) — web research with Tavily/DuckDuckGo + scratch notes + artifacts.
-4. **Producer agent** (`producer_agent`) — final synthesis. No web search; relies on `list_completed_tasks` and `get_task_result`.
-5. **Critic agent** (`_critic_agent`) — QA evaluator with `output_type=TaskQAResult`.
-6. **Capability registry** — built-in capabilities (`research_agent`, `worker_agent`, `producer_agent`) + user-supplied ones.
-7. **Checkpoint recorder** — if `checkpoint=True`, initializes `CheckpointRecorder` writing to `_checkpoint/<uuid>/`.
+1. **Model** — resolves provider-prefixed strings (`"openai:..."`, `"anthropic:..."`, `"openai_compat:..."`, `"openrouter:..."`) or accepts a `pydantic_ai.Model` instance. Wraps the HTTP client with `AsyncTenacityTransport` for retry on rate limits/transient errors. Default model is `"gpt-5.2"`.
+2. **SupervisorTools** (`_supervisor_tools`) — `SupervisorTools` class instance wrapping `add_task`, `patch_task`, `cancel_task`, `mark_final_task`, `update_task_status`, `view_qa_report`, `declare_output_file`, `create_plan`. Registered with the supervisor agent via `_default_supervisor_tools()` (tool set depends on `planning_mode`). Includes `RUNNING` guard — `update_task_status` rejects setting a task to `RUNNING`; only the executor can claim tasks.
+3. **Researcher agent** (`_researcher_agent`) — web research with Tavily/DuckDuckGo + scratch notes + artifacts. Created in `_setup_default_capabilities()`.
+4. **Producer agent** — final synthesis. No web search; relies on `list_completed_tasks` and `get_task_result`.
+5. **General worker agent** — general-purpose task execution (analysis, summarization, etc.).
+6. **Critic agent** (`_critic_agent`) — QA evaluator with `output_type=TaskQAResult`. Tools: `get_current_datetime`, `think_tool`, `get_task_result`, `list_artifacts`, `get_artifact`.
+7. **TaskExecutor** (`_executor`) — handles concurrent task scheduling, single-task execution with context overflow retry, output coercion, token usage tracking.
+8. **Scheduler** (`_scheduler`) — deterministic DAG state normalization.
+9. **CriticHandler** (`_critic_handler`) — applies critic QA verdicts and auto-declares output files. Accepts `set_output_file_cb` callback invoked when a task passes QA — checks explicit metadata, task artifacts, and regex-extracted file names from task objectives.
+10. **Capability registry** — built-in capabilities (`research_agent`, `worker_agent`, `producer_agent`) + user-supplied ones.
+11. **Checkpoint recorder** — if `checkpoint=True`, initializes `CheckpointRecorder` writing to `checkpoint_path/events.jsonl` and `summaries.jsonl`.
+
+### Constructor Parameters
+
+| Parameter | Type | Default | Purpose |
+|---|---|---|---|
+| `objective` | `str` | (required) | Overall goal |
+| `model` | `str \| Model` | `"gpt-5.2"` | Model identifier or instance |
+| `default_capabilities_enabled` | `bool` | `False` | Register built-in capabilities |
+| `custom_supervisor` | `Agent \| None` | `None` | Custom supervisor agent |
+| `max_steps` | `int` | `20` | Max control-loop iterations |
+| `max_steps_no_progress` | `int` | `5` | Consecutive no-progress cycles before abort |
+| `max_concurrent_tasks` | `int` | `4` | Max parallel tasks per iteration |
+| `set_token_budget` | `int \| None` | `None` | Global token budget |
+| `capabilities` | `list[CapabilityDescription] \| None` | `None` | Additional capabilities |
+| `trace` | `bool` | `False` | Enable tracing |
+| `checkpoint` | `bool` | `False` | Enable event-sourced checkpointing |
+| `checkpoint_dir` | `Path \| str \| None` | `None` | Checkpoint directory |
+| `resume_from_checkpoint` | `bool` | `False` | Replay from existing checkpoint |
+| `verbose_logging` | `bool` | `False` | Richer debug logging |
+| `output_dir` | `Path \| str \| None` | `None` | Export artifacts to this directory |
+| `supervisor_context` | `str \| None` | `None` | Domain context injected into supervisor prompt |
+| `critic_context` | `str \| None` | `None` | Domain context injected into critic prompt |
 
 ### Key Methods
 
-| Method | Role |
-|---|---|
-| `run()` | Main control loop (see [Control Loop](#control-loop)). |
-| `execute()` | Runs a single task's capability, coerces output to `TaskResult`, handles context overflow retries. |
-| `_execute_ready_tasks()` | Claims READY tasks under `_plan_lock`, executes them in parallel via `TaskGroup`. |
-| `add_task()` / `patch_task()` / `cancel_task()` | Supervisor tools for DAG mutation. |
-| `mark_final_task()` | Sets exactly one task as `is_final=True`. |
-| `_scheduler_pass()` | Deterministic readiness propagation (PENDING→READY when deps satisfied, self-heals errored tasks). |
-| `_select_final_result()` | Deterministic final output selection (priority: `is_final=True` → has detail → producer_agent → newest). |
-| `consult_capability()` | Agent-to-agent bounded consult tool (max 1200 tokens, no tool calls). |
-| `handle_critic_result()` | Applies critic QA: `passed` → COMPLETED, `failed` + retries → RERUN (with feedback appended to objective), `failed` + exhausted → FAILED. |
-| `_cascade_cancellations()` | Transitively cancels downstream tasks when an upstream is CANCELLED. |
+| Method | Role | Delegates To |
+|---|---|---|
+| `run()` | Main control loop (see [Control Loop](#control-loop)). | — |
+| `execute()` | Runs a single task's capability, coerces output to `TaskResult`, handles context overflow retries. | `TaskExecutor.execute` |
+| `_execute_ready_tasks()` | Claims READY tasks under `_plan_lock`, executes them in parallel via `TaskGroup`. | `TaskExecutor._execute_ready_tasks` |
+| `add_task()` / `patch_task()` / `cancel_task()` | Supervisor tools for DAG mutation. | `SupervisorTools` |
+| `mark_final_task()` | Sets exactly one task as `is_final=True`. | `SupervisorTools` |
+| `update_task_status()` | Transitions a task between states (except `RUNNING` — only the executor can claim tasks). | `SupervisorTools` |
+| `view_qa_report()` | Returns full serialized QA report for a task. | `SupervisorTools` |
+| `declare_output_file()` | Marks a completed task's result as a file to export. | `SupervisorTools` |
+| `_scheduler_pass()` | Deterministic readiness propagation. | `Scheduler.scheduler_pass` |
+| `_select_final_result()` | Deterministic final output selection. | `Scheduler.select_final_result` |
+| `consult_capability()` | Agent-to-agent bounded consult tool (max 1200 tokens, no tool calls). | — |
+| `handle_critic_result()` | Applies critic QA: `passed` → COMPLETED, `failed` + retries → RERUN, `failed` + exhausted → FAILED. | `CriticHandler.handle_critic_result` |
+| `_cascade_cancellations()` | Transitively cancels downstream tasks when an upstream is CANCELLED. | `Scheduler.cascade_cancellations` |
+| `aclose()` | Flushes tracing and closes HTTP client. | — |
+| `__aenter__` / `__aexit__` | Async context manager support. | — |
+
+### Output Coercion (`_coerce_output_to_task_result`)
+
+Normalizes arbitrary capability outputs into `TaskResult`:
+- `TaskResult` → returned as-is (task_id corrected if needed).
+- `None` → `TaskResult` with `ERRORED` status.
+- `BaseModel` → serialized to JSON; if ≥16KB, stored as artifact with `artifact://` pointer.
+- `dict/list` → JSON-serialized; if ≥16KB, stored as artifact.
+- `str/Path/list of paths` → text content; files referenced are ingested into the artifact store (only files under `./tmp/` and checkpoint directory are allowed — security via root allowlisting). Size ≥16KB → stored as artifact.
+
+### Size Threshold
+
+`ARTIFACT_INLINE_THRESHOLD = 16_000` — outputs below this stay inline in `detailed_output`; above this are persisted to the artifact store and `detailed_output` becomes an `artifact://` pointer.
 
 ## Control Loop
 
 The main loop in `run()` runs for at most `max_steps` iterations:
 
 1. **Token budget check** — abort if global budget exceeded.
-2. **Scheduler pass** — `_scheduler_pass()` normalizes readiness and self-heals.
-3. **Supervisor call** — formats the prompt (objective + status board + capabilities) and calls the supervisor agent. On first step, injects `BOOTSTRAP_INSTURCT` (planning mode); otherwise `ORCHESTRATION_INSTRUCT`.
-4. **Completion check** — validates invariants: exactly one `is_final=True` task and it must be COMPLETED with a result. Overrides if invariants fail.
-5. **Execute tasks** — `_execute_ready_tasks()` runs supervisor-selected READY tasks in parallel.
-6. **Critic evaluation** — for each result, runs the critic agent which returns `TaskQAResult`. `handle_critic_result()` applies the verdict.
+2. **Scheduler pass** — `_scheduler_pass()` normalizes readiness and self-heals. Report injected into next supervisor prompt.
+3. **Supervisor call** — formats the prompt (objective + status board + capabilities + scheduler notes) and calls the supervisor agent. On first step (empty plan), injects `BOOTSTRAP_INSTRUCT` (encourages `create_plan` for atomic planning); otherwise `ORCHESTRATION_INSTRUCT` (emphasizes repair tools: `patch_task` → `cancel_task` → `add_task`).
+4. **Completion check** — validates invariants: exactly one `is_final=True` task, COMPLETED with a result. Overrides if invariants fail (treated as no-progress cycle).
+5. **Execute tasks** — `_execute_ready_tasks()` runs supervisor-selected READY tasks in parallel via `TaskGroup`.
+6. **Critic evaluation** — for each result, runs the critic agent. `handle_critic_result()` applies the verdict: `passed` → COMPLETED; `failed` + retries < max → RERUN (feedback appended to `sub_task_objective`); `failed` + max → FAILED.
 7. **Checkpoint** — if enabled, persists state summary.
 8. **No-progress guardrail** — 3 consecutive cycles with no executed tasks → abort with deadlock report.
 
 ## Built-in Nodes
 
-All are `pydantic_ai.Agent` instances sharing the same model.
+All are `pydantic_ai.Agent` instances sharing the same model. All agents use prompt caching (`"cache_prompt": True`, `"slot_id": -1`).
 
 ### Supervisor (DAG Architect)
 
 - **Role**: Plans the initial DAG, decides which tasks to run next, patches/cancels tasks, declares completion.
-- **System prompt**: `COMPRESSED_SUPER_PROMPT` / `DYNAMIC_SUPERVISOR_SYS_PROMPT` (prompts_v2.py).
-- **Key tools**: `add_task`, `patch_task`, `cancel_task`, `mark_final_task`, `update_task_status`, `view_qa_report`.
-- **Repair protocol**: 3 levels — Patch (refine objective), Pivot (cancel + reroute), Replan (structural reset).
+- **System prompt**: `COMPRESSED_SUPER_PROMPT` optionally injected with `supervisor_context` via `_inject_context()`.
+- **Key tools**: `create_plan`, `add_task`, `patch_task`, `cancel_task`, `mark_final_task`, `update_task_status`, `view_qa_report`, `declare_output_file`, `think_tool`, `get_current_datetime`.
+- **Tool set depends on `planning_mode`**:
+  - `"fixed"`: base tools only (update_status, cancel, view_qa_report) — no add/patch/create_plan.
+  - Default (`"llm"`): all tools including mutating ones.
+- **Repair protocol** (after `create_plan`):
+  1. `patch_task` — Fix failed tasks by refining objectives, incorporating critic feedback.
+  2. `cancel_task` — Remove unworkable tasks; patch downstream to redirect dependencies.
+  3. `add_task` — Only for genuinely new tasks not anticipated in the original plan.
 
 ### Researcher
 
 - **Role**: Web research with structured citation.
-- **Tools**: Tavily/DuckDuckGo search, `think_tool`, `append_scratch_note`, `get_current_datetime`, artifacts.
+- **Tools**: Tavily/DuckDuckGo search, `think_tool`, `append_scratch_note`, `read_scratch_notes`, `get_current_datetime`, artifacts (`put_artifact`, `get_artifact`, `list_artifacts`, `attach_artifact_to_result`), `consult_capability`.
 - **System prompt**: `COMPRESSED_RESEARCH_SYS_PROMPT`.
 - **Output**: `TaskResult` with `sources` populated as `SourceRef` objects.
 
@@ -220,14 +394,22 @@ All are `pydantic_ai.Agent` instances sharing the same model.
 - **Role**: Final synthesis from completed task outputs.
 - **Constraint**: No web search. Must rely solely on `list_completed_tasks` and `get_task_result`.
 - **System prompt**: `COMPRESSED_PRODUCER_SYS_PROMPT`.
-- **Critical**: Cannot request more information; must set status=errored if insufficient.
+- **Tools**: `list_completed_tasks`, `get_task_result`, artifacts, `think_tool`.
+
+### General Worker
+
+- **Role**: General-purpose task execution (analysis, summarization, document editing, code/log interpretation).
+- **System prompt**: `COMPRESSED_WORKER_SYS_PROMPT`.
+- **Tools**: `list_completed_tasks`, `get_task_result`, artifacts (`put_artifact`, `get_artifact`, `list_artifacts`, `attach_artifact_to_result`), `think_tool`, `append_scratch_note`, `read_scratch_notes`, `get_current_datetime`.
 
 ### Critic (QA Evaluator)
 
 - **Role**: Evaluates each worker output against the sub-task objective.
+- **System prompt**: `COMPRESSED_CRITIC_SYS_PROMPT` optionally injected with `critic_context`.
+- **Prompt construction**: `_format_critic_input_prompt()` — instructs critic to call `get_task_result` and `get_artifact` for full evidence before judging.
+- **Key tools**: `get_current_datetime`, `think_tool`, `get_task_result`, `list_artifacts`, `get_artifact`.
 - **Output**: `TaskQAResult` with `passed`, `reasoning`, `task_feedback`.
-- **System prompt**: `COMPRESSED_CRITIC_SYS_PROMPT` / `CRITIC_SYS_PROMPT`.
-- **Decision flow**: passed → `COMPLETED`; failed + retries < max → `RERUN` (feedback appended to objective); failed + max → `FAILED`.
+- **Decision flow**: `passed` → `COMPLETED`; `failed` + retries < max → `RERUN` (feedback appended to `sub_task_objective`); `failed` + max → `FAILED`.
 
 ## Capability System
 
@@ -253,32 +435,61 @@ CapabilityDescription(
 | `pydantic_ai.Agent` | `AgentRunner` | Calls `agent.run(prompt, deps, usage_limits)`. |
 | Async callable | `AsyncFuncRunner` | Inspects signature, injects `prompt`/`deps`/`task`/`runtime_state`/`usage_limits` + `TaskItem.parameters`. |
 | Sync callable | `SyncFuncRunner` | Same injection, runs via `asyncio.to_thread`. |
-| Already a runner | Pass-through | Objects with a `.run(...)` method. |
+| Already a runner | Pass-through | Objects with a `.run(...)` method (callable=False). |
 
-### Signature Injection
+`is_async_callable()` handles `async` functions, `partial` wrappers, and callable classes with async `__call__`.
+
+### Signature Injection (`capabilities/runner_v2.py`)
 
 For callable capabilities, `_build_injected_call()` maps function parameters to runtime values:
 
-1. Named injection: `prompt`, `text`, `input`, `question`, `query` → task prompt string.
-2. Context injection: `deps`, `task_deps`, `runtime_state`, `state`, `runtime` → `RuntimeState`.
-3. Task injection: `task`, `step` → `TaskItem`.
-4. Limits injection: `usage_limits`, `limits` → `UsageLimits`.
-5. Parameters passthrough: `parameters`, `params`, `task_parameters` → `TaskItem.parameters` dict.
-6. Annotation-based: matches type hints (`TaskRunDeps`, `RuntimeState`, `TaskItem`, `UsageLimits`).
-7. **kwargs: any remaining `TaskItem.parameters` keys are forwarded.
+1. **Named injection**: `prompt`, `text`, `input`, `question`, `query` → task prompt string.
+2. **Context injection**: `deps`, `task_deps` → `TaskRunDeps`; `runtime_state`, `state`, `runtime` → `RuntimeState`.
+3. **Task injection**: `task`, `step` → `TaskItem`.
+4. **Limits injection**: `usage_limits`, `limits` → `UsageLimits`.
+5. **Parameters passthrough**: `parameters`, `params`, `task_parameters` → `TaskItem.parameters` dict.
+6. **Annotation-based**: matches type hints (`TaskRunDeps`, `RuntimeState`, `TaskItem`, `UsageLimits`).
+7. **\*\*kwargs**: any remaining `TaskItem.parameters` keys are forwarded.
+
+If a required parameter cannot be resolved, a `TypeError` is raised with a helpful message listing available parameter keys.
+
+### Legacy Runner (`capabilities/runner.py`)
+
+Simplified runner that does NOT perform signature injection. Async/sync callables are invoked as `func(prompt, deps)`. Kept for backwards compatibility.
+
+### Helper Builders (`capabilities/results.py`)
+
+- `ok_result(task, summary, detailed_output, data, artifacts, metadata)` → `TaskResult` with `COMPLETED` status.
+- `error_result(task, error_msg, summary, detailed_output, data, metadata)` → `TaskResult` with `ERRORED` status.
+- `model_to_data(model)` → JSON-safe dict from Pydantic model.
 
 ### Callable Input Schema (`capabilities/introspection.py`)
 
-`callable_input_schema(func)` introspects a function's signature to produce a JSON-schema-like dict showing required/optional parameters. Used to inform the supervisor about what structured inputs a callable capability needs.
+- `callable_input_schema(func)` introspects a function's signature to produce a JSON-schema-like dict showing required/optional parameters. Excludes injected parameter names.
+- `format_callable_inputs_for_prompt(schema, max_items=8)` formats the schema into a compact prompt string for the supervisor.
+- `unwrap_callable(tool_func)` recovers the original callable from runner wrappers.
+- `INJECTED_PARAM_NAMES` — set of parameter names the runtime injects automatically.
 
 ## Scheduler
 
-`_scheduler_pass()` is a deterministic, non-LLM pass that runs each cycle:
+`Scheduler` class (`agents/scheduler.py`, ~428 lines) — deterministic, non-LLM pass that runs each cycle:
 
 1. **Unknown capability detection** — marks tasks with unrecognized `capability` as ERRORED.
-2. **Missing parameter self-heal** — for callable capabilities, checks `TaskItem.parameters` for required args. Errors if missing; self-heals back to READY once supervisor patches them.
-3. **Dependency propagation** — PENDING → READY when all deps are COMPLETED; READY → PENDING if deps are no longer met.
-4. **Report** — returns a human-readable report injected into the next supervisor prompt.
+2. **Callable parameter self-heal** — for callable capabilities, checks `TaskItem.parameters` for required args. If a task was previously errored for missing params and the supervisor has since patched them, promotes back to READY (if deps are satisfied).
+3. **Missing parameter erroring** — if required parameters are still missing, transitions PENDING/READY/RERUN tasks to ERRORED.
+4. **Dependency propagation** — PENDING → READY when all deps are COMPLETED; READY → PENDING if deps are no longer met.
+5. **Cancellation cascade** — transitively marks downstream tasks as CANCELLED when an upstream is CANCELLED.
+
+The scheduler also respects the `planning_complete` flag on `RuntimeState`:
+- When `False`: Supervisor receives `BOOTSTRAP_INSTRUCT` to build initial plan.
+- When `True`: Supervisor receives `ORCHESTRATION_INSTRUCT` to execute and repair.
+
+Additional static/instance methods:
+- `is_terminal_status(status)` — `COMPLETED`, `FAILED`, or `CANCELLED` (ERRORED is intentionally non-terminal).
+- `dependencies_satisfied(step, ctx)` — all deps are COMPLETED.
+- `select_final_result(runtime_state)` — deterministic: `is_final=True` → has detail → producer_agent → newest.
+- `build_deadlock_report(runtime_state, decision)` — explains why no tasks ran.
+- `apply_seed_plan(runtime_state, seed_plan)` — validates and applies a `Plan`.
 
 ## Tools
 
@@ -287,6 +498,7 @@ For callable capabilities, `_build_injected_call()` maps function parameters to 
 | Tool | Purpose |
 |---|---|
 | `think_tool` | Private scratchpad for agent reasoning (returns empty string, no side effects). |
+| `ask_user` | Prompts the user for input (blocking call via `asyncio.to_thread`). |
 | `append_scratch_note` / `read_scratch_notes` | In-memory scratchpad per task, checkpointed. |
 | `get_current_datetime` | Returns ISO-8601 current time. |
 | `write_to_file_system` / `read_from_file_system` / `delete_from_file_system` | Filesystem tools (NOT enabled by default — orchestrator is in-memory focused). |
@@ -301,11 +513,15 @@ Content-addressed file store (sha256) for durable, resumable artifact storage:
 
 | Tool | Purpose |
 |---|---|
-| `put_artifact` | Store content; returns `ArtifactRef` JSON (id + uri). |
-| `get_artifact` | Read artifact by id or uri (bounded to `max_chars`). |
+| `put_artifact` | Store content; returns `ArtifactRef` JSON (id + uri). Auto-detects text vs base64-encoded binary. |
+| `get_artifact` | Read artifact by id or uri (bounded to `max_chars`). Returns binary artifacts as a message. |
 | `list_artifacts` | List artifacts recorded on a task's metadata. |
 | `attach_artifact_to_result` | Stage an `ArtifactRef` in `task.metadata["result_artifacts"]` for automatic merge into `TaskResult.artifacts`. |
 | `store_file_as_artifact` | Internal: ingest a host-side file into the artifact store. |
+
+**Auto-detection for binary content**: `put_artifact` automatically detects whether content is text (UTF-8) or base64-encoded binary. If the content decodes as valid base64 AND the result is NOT valid UTF-8, it's treated as binary content.
+
+**File export flow**: Agents use `put_artifact` to store files (written to checkpoint directory's `artifacts/`). The supervisor calls `declare_output_file(task_id=N, filename="report.md")` to mark a task's result for export. At run end, `_write_declared_outputs()` copies the artifacts to `output_dir/` with human-readable names.
 
 Artifact root: checkpoint directory's `artifacts/` subfolder when checkpointing is enabled; otherwise falls back to `tools/tmp_files/artifacts/`.
 
@@ -317,11 +533,24 @@ Thin wrappers around `MemoryLayer` for `list_knowledge` / `get_knowledge` on the
 
 Event-sourced durability via append-only JSONL log:
 
-- **CheckpointRecorder** (`manager/checkpointer.py`): Writes `events.jsonl` and `summaries.jsonl`.
-- **Event types**: `task_added`, `task_patched`, `task_status_updated`, `task_result`, `task_metadata_appended`, `scratch_note_appended`, `supervisor_decision`, `critic_feedback`, `final_task_set`.
-- **Large result sidecars**: When `detailed_output` exceeds 4000 chars, full payload is saved to `{checkpoint}/task_results/task_{id}.json` and a truncated preview is stored in the event log.
+- **CheckpointRecorder** (`manager/checkpointer.py`): Writes `events.jsonl` and `summaries.jsonl` to the checkpoint directory. Uses `asyncio.Lock` for thread safety.
+- **Event types**: `task_added`, `task_patched`, `task_status_updated`, `task_result`, `task_metadata_appended`, `scratch_note_appended`, `supervisor_decision`, `critic_feedback`, `final_task_set`, `plan_created`.
 - **Resume**: `_replay_checkpoint()` replays all events to reconstruct `RuntimeState`. `_apply_event()` is a typed dispatcher for each event type.
-- **Task result persistence**: `_record_task_result()` stores the full `TaskResult` as JSON; if large, persists a sidecar and stores a pointer in the event.
+- **Task result persistence**: `_record_task_result()` stores the full `TaskResult` as JSON. Large results are already stored as artifacts with `artifact://` pointers in `detailed_output`, so they are fully replayable from the JSONL + artifact store.
+
+### Checkpoint Replay Events
+
+| Event Type | Effect on Replay |
+|---|---|
+| `task_added` | Creates `TaskItem`, updates `next_task_id` |
+| `task_patched` | Updates `sub_task_objective`, `dependencies`, `capability`, `parameters`, `is_final` |
+| `final_task_set` | Enforces at-most-one `is_final=True` invariant |
+| `task_status_updated` | Sets `status`, `error_msg`, appends to `status_history` |
+| `task_result` | Restores `TaskResult` (inline JSON or `artifact://` pointer) |
+| `task_metadata_appended` | Merges into task metadata (list append, string concat, or replacement) |
+| `scratch_note_appended` | Concatenates to task's `scratch_notes` |
+| `critic_feedback` | Restores `TaskQAResult` and `attempt_count` |
+| `plan_created` | Replays full DAG from `tasks` list, enforces at-most-one final, sets `planning_complete=True` |
 
 ## Tracing & Observability
 
@@ -334,7 +563,7 @@ Multi-backend tracing (`observe/tracing.py`):
 | LangSmith | `LANGCHAIN_API_KEY` / `LANGSMITH_API_KEY` | `@traceable(name=...)` |
 | None | (default) | No-op |
 
-`autodetect_tracing_backend()` picks the first available. `@traced()` decorator routes to the active backend. `Agent.instrument_all()` is called for Langfuse to show nested agent/model/tool spans.
+`autodetect_tracing_backend()` picks the first available. `@traced()` decorator routes to the active backend. `flush_tracing()` ensures events are sent before process exit.
 
 ## Memory Layer
 
@@ -347,23 +576,23 @@ SQLite-backed with three memory types:
 - **Semantic**: Facts, knowledge
 - **Procedural**: How-to's, processes
 
-Key methods: `store()`, `search()` (semantic similarity), `get_recent()`, `store_fact()`, `get_facts()`, `build_context()`, `delete()`.
+Key methods: `store()`, `search()` (semantic similarity), `get_recent()`, `store_fact()`, `get_facts()`, `build_context()`, `delete()`, `count()`.
 
 ### Embedder (`memory/embedder.py`)
 
-Falls back from `sentence-transformers` (MiniLM-L6-v2, 384-dim) to a deterministic hash-based bag-of-words embedding (256-dim, MD5-based) when no real model is installed.
+Falls back from `sentence-transformers` (MiniLM-L6-v2, 384-dim) to a deterministic hash-based bag-of-words embedding (256-dim, MD5-based) when no real model is installed. `DIM = 256`.
 
 ### Memory Tools (`memory/tools.py`)
 
-8 tool definitions: `memory_store`, `memory_search`, `memory_recent`, `memory_fact_set`, `memory_fact_get`, `memory_context`, `memory_delete`, `memory_stats`.
+8 tool definitions with `ToolDef` registry: `memory_store`, `memory_search`, `memory_recent`, `memory_fact_set`, `memory_fact_get`, `memory_context`, `memory_delete`, `memory_stats`. `register_tools(mem)` returns a `{name: callable}` dict.
 
 ## Workflow YAML
 
-`workflow/yaml.py` provides `import_yaml_workflow(path)` to load pre-defined DAGs from YAML files.
+`workflow/yaml.py` provides `import_yaml_workflow(path, auto_mark_final=True)` to load pre-defined DAGs from YAML files.
 
-- Validates against `WorkflowYamlConfig` (strict schema, no unknown keys).
+- Validates against `WorkflowYamlConfig` (strict schema, `extra='forbid'`).
 - Runs DAG validation: unique IDs, no self-dependencies, cycle detection via DFS.
-- Auto-marks the highest task_id as `is_final=True` if not set.
+- Auto-marks the highest task_id as `is_final=True` if not set (when `auto_mark_final=True`).
 - Converts to canonical `Plan` for use as `seed_plan` in `PydanTask`.
 
 ---
@@ -376,92 +605,78 @@ Falls back from `sentence-transformers` (MiniLM-L6-v2, 384-dim) to a determinist
 
 | Principle | Practice |
 |---|---|
-| **SOLID** | Single Responsibility, Open/Closed, Liskov Substitution, Interface Segregation, Dependency Inversion. Every class, function, and module should have one reason to change. |
-| **DRY** | No copied logic. Extract repeated patterns into named, tested functions. If you paste something three times, it belongs in a shared location. |
-| **KISS** | Prefer the simplest solution that works. Avoid abstractions until repetition proves they are necessary. Complexity must be earned. |
-| **YAGNI** | Do not build for hypothetical future needs. Implement only what is required by the current specification or failing test. |
-| **Fail Fast** | Validate inputs at boundaries. Raise clear, typed errors early — never silently swallow exceptions or return `None` when an error is more appropriate. |
+| **SOLID** | Single Responsibility, Open/Closed, Liskov Substitution, Interface Segregation, Dependency Inversion. |
+| **DRY** | No copied logic. Extract repeated patterns into named, tested functions. |
+| **KISS** | Prefer the simplest solution that works. Avoid abstractions until repetition proves they are necessary. |
+| **YAGNI** | Do not build for hypothetical future needs. |
+| **Fail Fast** | Validate inputs at boundaries. Raise clear, typed errors early. |
 | **Immutability First** | Prefer immutable data structures and pure functions. Mutable state should be explicit, localized, and documented. |
 
 ### Naming & Readability
 
-- **Variables**: `snake_case`, descriptive, noun-phrases. `user_count`, not `uc`. `is_valid` not `ok`.
-- **Functions**: `snake_case`, verb-phrases. `validate_input`, `fetch_user_profile`.
-- **Classes**: `PascalCase`, noun-phrases. `CheckpointRecorder`, `CapabilityRunner`.
-- **Constants**: `UPPER_SNAKE_CASE`. `DEFAULT_TIMEOUT`, `MAX_RETRIES`.
-- **Private**: Leading underscore — `_internal_method()`. Protected: `__mangled__` only when intentional.
-- **Type hints on every function signature**. Even `() -> None`. The reader should not need to read the body to understand inputs/outputs.
-- **Comments explain *why*, not *what***. Never comment obvious code — refactor it instead. If a comment explains what the code does, the code should be self-evident.
+- **Variables**: `snake_case`, descriptive, noun-phrases.
+- **Functions**: `snake_case`, verb-phrases.
+- **Classes**: `PascalCase`, noun-phrases.
+- **Constants**: `UPPER_SNAKE_CASE`.
+- **Private**: Leading underscore — `_internal_method()`.
+- **Type hints on every function signature**.
+- **Comments explain *why*, not *what***.
 
 ### Function Design
 
-- **Max 4 levels of nesting**. If you are deeper, extract a function.
-- **Max 10 parameters**. If you exceed, pack them into a dataclass or config object.
-- **Single exit point** is a guideline, not a rule. Early returns are preferred over flag variables.
+- **Max 4 levels of nesting**. Extract a function if deeper.
+- **Max 10 parameters**. Pack into a dataclass or config object if exceeded.
+- **Single exit point** is a guideline. Early returns preferred over flag variables.
 - **Functions should fit on one screen** (~30-40 lines). Longer = extract.
-- **Prefer composition over inheritance**. Use protocols (`Protocol[T]`) for interfaces, not base classes.
+- **Prefer composition over inheritance**. Use protocols (`Protocol[T]`) for interfaces.
 
 ### Module & File Design
 
-- **Single responsibility per file**. One logical concept per file.
+- **Single responsibility per file**.
 - **Max 300 lines per file** (excluding auto-generated code, type stubs, and test files).
-- **Imports ordered**: stdlib → third-party → local. Grouped with blank lines between sections.
-- **No circular imports**. If two modules import each other, extract the shared types into a third module.
-- **`__init__.py` files are public API surface**, not implementation details. Export only what consumers need.
+- **Imports ordered**: stdlib → third-party → local. Grouped with blank lines.
+- **No circular imports**.
+- **`__init__.py` files are public API surface**, not implementation details.
 
 ### Error Handling
 
-- **Specific over generic**. `ValueError("task_id must be positive")` not `ValueError("bad input")`.
-- **Never `except Exception:` without re-raising or logging**. Catch the narrowest exception possible.
-- **Use Pydantic `Field(description=...)` for all model fields** so errors and docs are self-documenting.
-- **Log at appropriate levels**: `logger.info()` for expected events, `logger.warning()` for recoverable issues, `logger.error()` for failures. Never `print()`.
-- **Context matters in errors**: include enough information to diagnose without leaking secrets.
+- **Specific over generic**. Include enough information to diagnose.
+- **Never `except Exception:` without re-raising or logging**.
+- **Use Pydantic `Field(description=...)`** for all model fields.
+- **Log at appropriate levels**: `logger.info()`, `logger.warning()`, `logger.error()`. Never `print()`.
 
 ### Type Safety
 
 - **`from __future__ import annotations`** at the top of every new file.
-- **No `Any` unless unavoidable**. If used, add a comment explaining why and for how long.
-- **Use `Optional[T]` (or `T | None`) explicitly**. Never rely on `None` defaults as a signal of optionality without the type hint.
-- **Prefer `Literal` over string magic**: `status: Literal["pending", "running", "done"]` not `status: str`.
-- **Use `Protocol` for structural subtyping** (duck typing with type safety) rather than deep class hierarchies.
+- **No `Any` unless unavoidable**.
+- **Use `Optional[T]` (or `T \| None`) explicitly**.
+- **Prefer `Literal` over string magic**.
+- **Use `Protocol` for structural subtyping**.
 
 ### Testing
 
 | Rule | Detail |
 |---|---|
-| **Tests are first-class code** | Same quality standards as production code: typed, documented, readable. |
-| **One assert per test** (mostly) | Each test verifies one behavior. Multiple asserts are fine when they test a single atomic outcome. |
-| **Test names are sentences** | `async def test_execute_returns_task_result_on_success()` — read like a spec. |
-| **Arrange / Act / Assert** | Structure every test in three clearly separated blocks. |
-| **Mock at boundaries** | Mock I/O (HTTP, filesystem, LLM calls), not pure logic. Test the real function, fake the outside world. |
-| **No network in unit tests** | All external calls must be patched. Use `pytest-asyncio` for async tests. |
-| **Cover the happy path AND the failure modes** | For every public function: what happens with valid input, invalid input, edge cases, and errors. |
+| **Tests are first-class code** | Same quality standards as production code. |
+| **One assert per test** (mostly) | Multiple asserts fine for a single atomic outcome. |
+| **Test names are sentences** | Read like a spec. |
+| **Arrange / Act / Assert** | Clearly separated blocks. |
+| **Mock at boundaries** | Mock I/O, not pure logic. |
+| **No network in unit tests** | All external calls must be patched. |
 | **Test files mirror source** | `src/pydantask/agents/agent.py` → `test/test_agent.py`. |
-| **Run `pytest` before every commit** | No untested changes land in the repo. |
 
 ```bash
-# Standard test command
-pytest
-
-# With coverage
+pytest                    # Run all tests
 pytest --cov=src/pydantask --cov-report=term-missing
-
-# Specific test file
 pytest test/test_agent.py -v
-
-# Async tests
-pytest test/test_agent.py -v --asyncio-mode=auto
 ```
 
 ### Documentation
 
 | Rule | Detail |
 |---|---|
-| **Docstrings on every public function/class** | Google or NumPy style. At minimum: one-line summary, Args, Returns. |
-| **README.md is the on-ramp** | New users should understand what the project is, how to install, and how to run their first example within 3 minutes. |
+| **Docstrings on every public function/class** | Google or NumPy style. |
 | **CLAUDE.md is the developer wiki** | Any AI agent or human developer should be able to understand and navigate the codebase from this file alone. |
-| **CHANGELOG or git history tells the story** | Write meaningful commit messages: `fix: handle missing parameters in callable capabilities` not `fix stuff`. |
-| **Inline comments for non-obvious *why*** | If the code is a workaround, has a known limitation, or depends on external behavior — document it. |
 
 #### Docstring Template
 
@@ -483,71 +698,44 @@ async def my_function(
 
     Raises:
         ValueError: When param is empty.
-        RuntimeError: When connection fails.
     """
 ```
-
-### API & Interface Design
-
-- **Explicit over implicit**. Prefer required parameters with defaults over magic behavior.
-- **Backwards compatibility is a feature**. Deprecate gently with `warnings.warn()` before removing.
-- **Version your public API**. Semantic versioning (semver) — MAJOR.MINOR.PATCH. Breaking changes → MAJOR.
-- **Configuration over code for tunables**. Token limits, timeouts, retry counts — all configurable, not hardcoded.
-- **Return rich error types** or at minimum structured dicts, not raw strings.
-
-### Performance
-
-- **Measure before optimizing**. Profiling comes first; optimization follows data.
-- **I/O is the bottleneck**. Use async I/O (`asyncio`, `aiofiles`) for network and filesystem operations.
-- **Truncate early, not late**. Limit data at the source (DB queries, tool outputs, LLM prompts) rather than filtering downstream.
-- **State the complexity**. If an algorithm is O(n²) or worse, add a comment explaining why it is acceptable.
-
-### Security
-
-- **Never log secrets**. API keys, tokens, credentials — sanitize before logging.
-- **Validate all external input**. User input, file paths, URLs — validate at the boundary before use.
-- **SSRF protection** on any network tool. Block localhost, private IP ranges, DNS rebinding targets.
-- **Least privilege**. Agents and tools should only have access to what they need. Default to read-only; write only when necessary.
-- **Content-addressed storage** for artifacts (sha256). Prevents path traversal and ensures integrity.
 
 ### Agent-Specific Requirements
 
 > Any agent — whether a `pydantic_ai.Agent` sub-agent, an AI coding assistant, or an autonomous agent contributing code — MUST follow these rules:
 
-1. **No silent failures**. Every agent output path must handle errors explicitly. Never return `""` or `None` as a success signal.
-2. **Structured outputs**. All agent outputs conform to Pydantic models (`TaskResult`, `SupervisorDecision`, etc.). No raw text where a schema exists.
-3. **Tool contracts are contracts**. If a tool declares a parameter, it must be documented, type-hinted, and validated.
-4. **Context budget awareness**. Agents should never dump entire datasets into LLM prompts. Use `max_chars`, pagination, and artifact references.
-5. **Checkpoint progress**. Long-running agents call `append_scratch_note()` to save state. Recovery without checkpointing is unacceptable.
-6. **No unbounded loops**. Every agent has a tool call limit (`tool_calls_limit`). Agents should reflect via `think_tool` before making more than 3 tool calls.
-7. **Citation integrity**. Research agents must never invent sources. Every claim that needs backing requires a `SourceRef`.
-8. **Deterministic fallbacks**. If an LLM call fails, the agent should fall back to cached state, scratch notes, or a structured error — not crash the run.
-
-### Code Review Checklist
-
-Before any PR (human or agent-generated):
-
-- [ ] All new code is type-hinted
-- [ ] All new public functions have docstrings
-- [ ] Tests cover happy path, edge cases, and error paths
-- [ ] No `Any` without a documented justification
-- [ ] No hardcoded secrets, keys, or credentials
-- [ ] Error messages are specific and actionable
-- [ ] No `print()` — use `logger` instead
-- [ ] No circular imports
-- [ ] `pytest` passes with no warnings
-- [ ] Changes are reflected in CLAUDE.md or docstrings where the public API changed
-- [ ] Agent prompts are consistent with existing style (`COMPRESSED_*` for production)
+1. **No silent failures**. Every agent output path must handle errors explicitly.
+2. **Structured outputs**. All agent outputs conform to Pydantic models.
+3. **Tool contracts are contracts**. Documented, type-hinted, and validated.
+4. **Context budget awareness**. Use `max_chars`, pagination, and artifact references.
+5. **Checkpoint progress**. Call `append_scratch_note()` to save state.
+6. **No unbounded loops**. Every agent has a tool call limit.
+7. **Citation integrity**. Research agents must never invent sources.
+8. **Deterministic fallbacks**. If an LLM call fails, fall back to cached state or structured error.
 
 ---
 
 ## Development Conventions
 
+### Extracted Component Architecture
+
+The `PydanTask` class delegates to four extracted components for testability and separation of concerns:
+
+| Component | File | Responsibility |
+|---|---|---|
+| `TaskExecutor` | `agents/executor.py` | Concurrent task scheduling, single-task execution, output coercion, token tracking, context overflow handling |
+| `SupervisorTools` | `agents/supervisor_tools.py` | DAG mutation tools (`add_task`, `patch_task`, `cancel_task`, `mark_final_task`, `declare_output_file`, `update_task_status`, `view_qa_report`, `create_plan`). Also includes `RUNNING` guard — `update_task_status` rejects setting a task to `RUNNING`; only the executor can claim tasks. |
+| `Scheduler` | `agents/scheduler.py` | Deterministic DAG normalization, dependency propagation, deadlock detection, result selection, cancellation cascading |
+| `CriticHandler` | `agents/critic_handler.py` | QA verdict application, status transitions, checkpoint event emission. Also auto-declares output files when a task passes QA (`set_output_file_cb` callback checks explicit metadata, task artifacts, and regex-extracted file names from task objectives). |
+
+Each component receives a `context_resolver` callable and checkpoint delegation callbacks, keeping them independent of `PydanTask`'s internal structure while retaining access to shared state at call time.
+
 ### Adding a new capability node
 
 1. Create a `pydantic_ai.Agent` with appropriate `system_prompt`, `tools`, `deps_type=TaskRunDeps`, `output_type=TaskResult`.
 2. Wrap with `CapabilityDescription(name="...", description="...", tool_func=...)`.
-3. If it's a plain callable (not an Agent), wrap with `as_runner(func)`.
+3. If it's a plain callable (not an Agent), wrap with `as_runner(func)` — the signature injection will auto-map parameters.
 4. Pass to `PydanTask(capabilities=[...])`.
 
 ### Adding a new tool
@@ -561,31 +749,48 @@ Before any PR (human or agent-generated):
 - Prefer `COMPRESSED_*` variants for production (shorter context, fewer tokens).
 - Full variants (`*_SYS_PROMPT`) exist for readability during development.
 - Supervisor prompts use `SUPERVISOR_INPUT_PROMPT.format(...)` with dynamic `plan_display` and `agent_display`.
+- Domain context injection via `supervisor_context` / `critic_context` constructor parameters.
+- Prompt caching enabled for supervisor and critic agents.
 
 ### Concurrency model
 
-- `_plan_lock` protects all plan mutations (task claiming, status updates, DAG edits).
+- `_plan_lock` (stored in `RuntimeState.plan_lock`) protects all plan mutations (task claiming, status updates, DAG edits).
 - `_execute_ready_tasks` uses `asyncio.TaskGroup` for parallel execution of independent tasks.
 - Critical sections are kept minimal to avoid contention.
-
-### Testing
-
-```bash
-pytest                    # Run all tests
-pytest test/test_agent.py  # Agent-specific tests
-```
-
-Tests mock LLM calls and test: task execution, tool behavior, YAML workflow import, URL fetching, checkpointing.
+- `max_concurrent_tasks` limits parallelism per iteration.
 
 ### Error handling
 
-- Context overflow: detected via `_is_context_limit_error()`, triggers a retry with a compressed prompt that includes scratch notes as checkpoint.
+- Context overflow: detected via `TaskExecutor._is_context_limit_error()`, triggers a retry with a compressed resume prompt including scratch notes as checkpoint (up to 2 retry attempts).
 - Token budget: checked at top of each loop iteration.
 - No-progress guardrail: 3 consecutive cycles without executed tasks → abort with deadlock report.
 - Max attempts per task: critic-driven; exceeded → `FAILED` status.
+- Output coercion: handles `None`, `BaseModel`, `dict/list`, `str/Path` uniformly.
 
 ### Model provider resolution
 
-- Bare string `"gpt-4.1-mini"` → OpenAI provider (default).
-- Prefixed `"openai:..."` or `"anthropic:..."` → explicit provider.
-- `Model` instance → used as-is (fully custom).
+| Provider | Prefix | Example |
+|---|---|---|
+| OpenAI (default) | Bare string or `openai:` | `"gpt-5.2"` or `"openai:gpt-4.1-mini"` |
+| OpenAI-compatible | `openai_compat:` | `"openai_compat:local-model"` |
+| OpenRouter | `openrouter:` | `"openrouter:model"` |
+| Anthropic | `anthropic:` | `"anthropic:claude-sonnet-4-5"` |
+| Custom | `Model` instance | `AnthropicModel("...")` |
+
+### Output Export
+
+When `output_dir` is configured:
+- `_write_declared_outputs()`: writes supervisor-declared output files (via `declare_output_file` tool).
+- `_export_outputs()`: exports agent-produced artifacts to the output directory.
+- `PydanTaskRunResult.output_files` contains `OutputFile` records for all exported files.
+- Name collisions are resolved with numeric suffixes.
+
+### Auto-declare Output Files
+
+Even if the supervisor forgets to call `declare_output_file`, completed tasks are **auto-declared** for export:
+
+1. **Explicit metadata** — if the supervisor set `metadata["output_file"]` on the task during planning.
+2. **Artifacts** — if the agent used `put_artifact()` + `attach_artifact_to_result()`, the artifact name is extracted.
+3. **Objective extraction** — a regex pattern matches file names in task objectives (e.g. "write trainer.py" → `trainer.py`).
+
+Auto-declaration happens in `CriticHandler.handle_critic_result()` right when a task passes QA and becomes `COMPLETED`. It sets `task.metadata["output_files"]` which `_write_declared_outputs()` picks up at run completion. Duplicate declarations are avoided.

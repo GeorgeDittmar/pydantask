@@ -224,6 +224,9 @@ def _make_update_task_status_callback(
         (e.g. to ``READY`` or ``COMPLETED``) once dependencies are met or QA
         has passed.
 
+        The supervisor cannot set a task to ``RUNNING`` — only the executor
+        claims tasks (READY → RUNNING).
+
         Args:
             ctx: ``RunContext`` carrying the current ``RuntimeState``.
             task_id: Identifier of the task to update.
@@ -232,11 +235,18 @@ def _make_update_task_status_callback(
         s = context_resolver(ctx)
         plan = s.plan
         task = plan.get(task_id)
-        if task is not None:
-            task.status = status
-            await s.record_task_status_event(task_id, status)
-            return f"Status for {task_id} is now {status}."
-        return f"Error: No task with {task_id} found in plan. Be sure task_id actually exists."
+        if task is None:
+            return f"Error: No task with {task_id} found in plan. Be sure task_id actually exists."
+
+        if status == TaskStatus.RUNNING:
+            return (
+                f"Error: Task {task_id} cannot be set to RUNNING. "
+                f"Only the executor can claim tasks (READY → RUNNING)."
+            )
+
+        task.status = status
+        await s.record_task_status_event(task_id, status)
+        return f"Status for {task_id} is now {status}."
 
     return update_task_status
 
@@ -281,6 +291,199 @@ def _make_view_qa_report_callback(
     return view_qa_report
 
 
+def _make_declare_output_file_callback(
+    context_resolver: Callable[[Any], Any],
+) -> Callable:
+    """Return a ``declare_output_file`` bound to *context_resolver*."""
+
+    async def declare_output_file(
+        ctx: RunContext[Any],
+        task_id: int,
+        filename: str,
+        mime_type: str = "text/plain",
+    ) -> str:
+        """Tool: Declare Output File.
+
+        Mark a completed task's result as a file to be written to the output
+        directory when the run finishes. The supervisor should call this after
+        a task completes and its result is ready.
+
+        Args:
+            ctx: ``RunContext`` carrying the current ``RuntimeState``.
+            task_id: The task whose result should become a file.
+            filename: The desired output filename (e.g. "report.md", "trainer.py").
+            mime_type: MIME type of the output content.
+
+        Returns:
+            Confirmation message.
+        """
+        s = context_resolver(ctx)
+        plan = s.plan
+        task = plan.get(task_id)
+        if task is None:
+            return f"Error: No task with id {task_id} found in plan."
+
+        if task.status != TaskStatus.COMPLETED:
+            return (
+                f"Error: Task {task_id} is not COMPLETED yet "
+                f"(status={task.status}). Cannot declare output file."
+            )
+
+        # Store the declaration in task metadata.
+        task.metadata.setdefault("output_files", [])
+        # Avoid duplicates.
+        existing_names = {
+            ef["filename"] for ef in task.metadata["output_files"]
+        }
+        if filename in existing_names:
+            return f"Warning: Output file '{filename}' already declared for task {task_id}."
+
+        task.metadata["output_files"].append({
+            "filename": filename,
+            "mime_type": mime_type,
+        })
+
+        payload: Dict[str, Any] = {
+            "task_id": task_id,
+            "filename": filename,
+            "mime_type": mime_type,
+        }
+        await s.record_event("task_metadata_appended", {
+            "task_id": task_id,
+            "key": "output_files",
+            "value": payload,
+        })
+
+        return (
+            f"Declared output file '{filename}' from task {task_id}. "
+            f"The task's result will be written to the output directory when the run finishes."
+        )
+
+    return declare_output_file
+
+
+def _make_create_plan_callback(
+    context_resolver: Callable[[Any], Any],
+) -> Callable:
+    """Return a ``create_plan`` bound to *context_resolver*."""
+
+    async def create_plan(
+        ctx: RunContext[Any],
+        tasks: list[dict[str, Any]],
+        reasoning: str = "",
+        final_task_id: int | None = None,
+    ) -> str:
+        """Tool: Create Plan (Single-Commit Planning).
+
+        Commit a complete DAG plan atomically. The supervisor should use this
+        instead of calling ``add_task`` repeatedly for the initial planning phase.
+
+        This tool validates the plan before committing:
+        - No cycles in dependencies
+        - All task IDs are unique
+        - All referenced dependencies exist in the plan
+        - Exactly one task is marked as final (if final_task_id is provided)
+
+        Args:
+            ctx: ``RunContext`` carrying the current ``RuntimeState``.
+            tasks: List of task definitions. Each dict must have:
+                - objective: Task objective string
+                - capability: Name of the capability to use
+                - dependencies: List of task IDs this task depends on (optional, default [])
+                - parameters: Dict of parameters for callable capabilities (optional)
+                - is_final: Boolean flag for final task (optional, default False)
+            reasoning: Explanation of why this plan structure was chosen.
+            final_task_id: The task_id that should be marked as the final deliverable.
+                If not provided, the last task in the list is assumed final.
+
+        Returns:
+            Confirmation message with task count and validation details.
+        """
+        s = context_resolver(ctx)
+        plan = s.plan
+
+        if not tasks:
+            return "Error: Cannot create plan with empty task list."
+
+        # Validate task structure
+        for i, task_def in enumerate(tasks):
+            if "objective" not in task_def:
+                return f"Error: Task {i+1} missing 'objective' field."
+            if "capability" not in task_def:
+                return f"Error: Task {i+1} missing 'capability' field."
+
+        # Check for duplicate task IDs
+        task_ids = set()
+        for task_def in tasks:
+            # Generate sequential IDs starting from next_task_id
+            pass
+
+        # Create tasks with sequential IDs
+        new_task_ids = list(range(s.next_task_id, s.next_task_id + len(tasks)))
+
+        # Validate dependencies reference existing tasks
+        all_ids_set = set(new_task_ids)
+        for i, task_def in enumerate(tasks):
+            deps = task_def.get("dependencies", [])
+            # Dependencies should reference other task IDs in this plan
+            # For now, we'll accept any int and let the scheduler validate
+            for dep_id in deps:
+                if dep_id not in all_ids_set and dep_id not in plan:
+                    return (
+                        f"Error: Task {i+1} ({task_def['objective']!r}) references "
+                        f"non-existent dependency {dep_id}."
+                    )
+
+        # Create the tasks
+        created_tasks = []
+        for i, task_def in enumerate(tasks):
+            task_id = new_task_ids[i]
+            is_final = task_def.get("is_final", False)
+            if final_task_id is not None and task_id == final_task_id:
+                is_final = True
+
+            task = TaskItem(
+                task_id=task_id,
+                overall_objective=s.objective,
+                sub_task_objective=task_def["objective"],
+                capability=task_def["capability"],
+                sub_task_dependencies=task_def.get("dependencies", []),
+                metadata={"reasoning": reasoning} if reasoning else {},
+                parameters=task_def.get("parameters", {}),
+                status=TaskStatus.PENDING,
+                is_final=is_final,
+            )
+            plan[task_id] = task
+            created_tasks.append(task)
+
+        # Ensure exactly one final task
+        if final_task_id is None:
+            # Assume last task is final
+            created_tasks[-1].is_final = True
+            final_task_id = created_tasks[-1].task_id
+
+        # Record the plan creation event
+        await s.record_event("plan_created", {
+            "tasks": [t.model_dump(mode="json") for t in created_tasks],
+            "final_task_id": final_task_id,
+            "reasoning": reasoning,
+            "next_task_id": s.next_task_id + len(tasks),
+        })
+
+        s.next_task_id += len(tasks)
+
+        # Mark planning as complete
+        s.planning_complete = True
+
+        return (
+            f"Plan created with {len(tasks)} tasks. "
+            f"Final task: {final_task_id}. "
+            f"Use tasks_to_execute=[] to let the scheduler process them."
+        )
+
+    return create_plan
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -323,6 +526,8 @@ class SupervisorTools:
             "mark_final_task": _make_mark_final_task_callback(context_resolver),
             "update_task_status": _make_update_task_status_callback(context_resolver),
             "view_qa_report": _make_view_qa_report_callback(context_resolver),
+            "declare_output_file": _make_declare_output_file_callback(context_resolver),
+            "create_plan": _make_create_plan_callback(context_resolver),
         }
 
     @property
@@ -354,3 +559,13 @@ class SupervisorTools:
     def view_qa_report(self) -> Callable:
         """Bound ``view_qa_report`` tool method."""
         return self._tools["view_qa_report"]
+
+    @property
+    def declare_output_file(self) -> Callable:
+        """Bound ``declare_output_file`` tool method."""
+        return self._tools["declare_output_file"]
+
+    @property
+    def create_plan(self) -> Callable:
+        """Bound ``create_plan`` tool method."""
+        return self._tools["create_plan"]

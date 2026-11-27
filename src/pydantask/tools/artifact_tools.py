@@ -239,7 +239,6 @@ async def put_artifact(
     content: str,
     name: str | None = None,
     mime_type: str = "text/plain",
-    content_is_base64: bool = False,
     task_id: int | None = None,
     max_preview_chars: int = DEFAULT_MAX_PREVIEW_CHARS,
 ) -> str:
@@ -250,12 +249,15 @@ async def put_artifact(
     - Agents do NOT choose file paths.
     - Content is stored under the run's checkpoint directory when available.
     - The tool returns a small JSON "ArtifactRef" containing an ID + URI.
+    - Auto-detects text vs binary: text content is written directly;
+      content that fails UTF-8 decoding is assumed base64-encoded binary
+      and decoded automatically.
 
     Args:
-        content: Artifact content as text (utf-8) or base64-encoded bytes.
+        content: Artifact content (text or base64-encoded binary).
         name: Optional human-friendly label.
-        mime_type: MIME type (e.g. "application/json", "text/markdown").
-        content_is_base64: If True, treat `content` as base64-encoded bytes.
+        mime_type: MIME type (e.g. "application/json", "text/markdown",
+            "image/png").
         task_id: Optional explicit task_id for supervisor-context calls.
         max_preview_chars: How much preview text to return.
 
@@ -271,13 +273,22 @@ async def put_artifact(
 
     safe_label = _safe_name(name)
 
-    # Normalize bytes
-    if content_is_base64:
+    # Normalize bytes — auto-detect text vs base64-encoded binary.
+    # Try base64 first: if the content decodes cleanly as base64, treat as binary.
+    # Otherwise treat as UTF-8 text.
+    raw: bytes
+    try:
+        raw = base64.b64decode(content, validate=True)
+        # Check that it's not valid UTF-8 text (meaningful binary data).
         try:
-            raw = base64.b64decode(content.encode("utf-8"), validate=True)
-        except Exception:
-            return "Error: content_is_base64=True but content is not valid base64."
-    else:
+            raw.decode("utf-8")
+            # Decoded to valid text — treat as text, not binary.
+            raw = (content or "").encode("utf-8")
+        except UnicodeDecodeError:
+            # Decoded to actual binary content — use the decoded bytes.
+            pass
+    except Exception:
+        # Not valid base64 — treat as UTF-8 text.
         raw = (content or "").encode("utf-8")
 
     sha256 = hashlib.sha256(raw).hexdigest()

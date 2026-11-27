@@ -18,6 +18,7 @@ CheckpointEventType = Literal[
     "supervisor_decision",
     "critic_feedback",
     "final_task_set",
+    "plan_created",
 ]
 
 
