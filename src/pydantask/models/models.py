@@ -194,21 +194,32 @@ class ArtifactRef(BaseModel):
 
 
 class OutputFile(BaseModel):
-    """Record of a file produced and exported from a PydanTask run.
+    """Metadata record for a file produced during a PydanTask run.
+
+    Unlike the legacy export system, this model stores the **checkpoint
+    artifact path** rather than a copied output-file path. The orchestrator
+    no longer copies files — it collects metadata and the user decides what
+    to do with the files.
 
     Attributes:
-        path: Absolute filesystem path in the output directory.
+        path: Absolute filesystem path to the artifact in the checkpoint store.
         name: Human-friendly filename.
         mime_type: MIME type of the file content.
+        category: Whether the file is a final deliverable or intermediate.
         source: Where the file originated — "artifact" (from the artifact store)
-            or "workspace" (from the default tools workspace directory).
+            or "workspace" (from inline detailed_output text).
         task_id: The task that produced this file.
         artifact_id: Content-addressed artifact ID, if source is "artifact".
     """
 
-    path: str = Field(description="Absolute filesystem path to the exported file.")
+    path: str = Field(
+        description="Filesystem path to the artifact (within the checkpoint store)."
+    )
     name: str = Field(description="Human-friendly filename for the file.")
     mime_type: str = Field(default="text/plain", description="MIME type of the file.")
+    category: Literal["deliverable", "intermediate"] = Field(
+        description="Whether this file is a final deliverable or intermediate artifact."
+    )
     source: Literal["artifact", "workspace"] = Field(
         description="Where the file came from: 'artifact' or 'workspace'."
     )
@@ -658,7 +669,7 @@ class PydanTaskRunResult(BaseModel):
     )
     output_files: list[OutputFile] = Field(
         default_factory=list,
-        description="Files exported to the output directory, if output_dir was configured.",
+        description="Metadata about artifacts produced during the run (checkpoint paths, categories).",
     )
 
 

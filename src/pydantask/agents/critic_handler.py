@@ -20,12 +20,16 @@ from pydantic_ai import RunContext
 
 from pydantask.models import ArtifactRef, TaskItem, TaskQAResult, TaskStatus
 
-# Pattern to extract file references from task objectives
-# Matches: "write trainer.py", "create README.md", "produce report.json",
-#           "Build trainer.py and create README.md",
-#           "Create a well-documented README.md file"
+# Pattern to extract file references from task objectives.
+#
+# We use ``findall`` (not ``search``) so we can pick the **last** match — the
+# actual output file — and discard earlier matches that are likely context
+# references (e.g. "Create README.md to understand the codebase and produce
+# trainer.py" should auto-declare *trainer.py*, not README.md).
+#
+# Matches: "write trainer.py", "create README.md", "produce report.json"
 _FILE_NAME_RE = re.compile(
-    r"""(?:write|create|produce|generate|output|build|make|deliver)\s+(?:[a-zA-Z0-9_\- ]*?\s+)?["']?(\w+\.\w+)["']?""",
+    r"""\b(?:write|create|produce|generate|output|build|make|deliver)\s+(?:[a-zA-Z0-9_\- ]*?\s+)?["']?(\w+\.\w+)["']?""",
     re.IGNORECASE,
 )
 
@@ -174,12 +178,20 @@ class CriticHandler:
                     candidates.append((ref["name"], ref.get("mime_type", "text/plain")))
 
         # Source 3: extract from objective (only if no explicit metadata was set)
-        # When the supervisor explicitly sets output_file, we honour that choice
-        # and do NOT supplement with files mentioned in the objective.
-        if not explicit_file:
-            objective_file = _FILE_NAME_RE.search(task.sub_task_objective)
-            if objective_file:
-                fname = objective_file.group(1)
+        # and only for tasks marked as deliverable during planning.
+        #
+        # Auto-declare from objectives is a convenience — the supervisor should
+        # declare output files explicitly during planning via create_plan or
+        # declare_output_file. Auto-declare only fires for tasks where the
+        # supervisor has set metadata.deliverable=True (either explicitly in
+        # create_plan or implicitly via mark_final_task).
+        #
+        # This prevents intermediate tasks (e.g. "Research README.md") from
+        # auto-declaring context references as output files.
+        if not explicit_file and task.metadata.get("deliverable"):
+            all_matches = _FILE_NAME_RE.findall(task.sub_task_objective)
+            if all_matches:
+                fname = all_matches[-1]  # Last match = actual output
                 all_declared = {c[0] for c in candidates}
                 if fname not in all_declared:
                     candidates.append((fname, self._guess_mime(fname)))

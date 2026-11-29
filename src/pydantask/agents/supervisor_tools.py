@@ -338,6 +338,10 @@ def _make_declare_output_file_callback(
         if filename in existing_names:
             return f"Warning: Output file '{filename}' already declared for task {task_id}."
 
+        # Mark as deliverable: declared output files are only exported for
+        # deliverable tasks. This ensures intermediate tasks never pollute
+        # the output directory with auto-declared files from their objectives.
+        task.metadata["deliverable"] = True
         task.metadata["output_files"].append({
             "filename": filename,
             "mime_type": mime_type,
@@ -392,6 +396,13 @@ def _make_create_plan_callback(
                 - dependencies: List of task IDs this task depends on (optional, default [])
                 - parameters: Dict of parameters for callable capabilities (optional)
                 - is_final: Boolean flag for final task (optional, default False)
+                - deliverable: Boolean flag indicating whether this task produces
+                  files for the output directory (optional, default False).
+                  If ``is_final`` is True, deliverable is implicitly True.
+                  Deliverable tasks can auto-declare files from their objectives;
+                  their declared files are exported to the output directory.
+                  Intermediate (non-deliverable) tasks produce checkpoint output
+                  only — their files are never exported.
             reasoning: Explanation of why this plan structure was chosen.
             final_task_id: The task_id that should be marked as the final deliverable.
                 If not provided, the last task in the list is assumed final.
@@ -438,9 +449,17 @@ def _make_create_plan_callback(
         created_tasks = []
         for i, task_def in enumerate(tasks):
             task_id = new_task_ids[i]
-            is_final = task_def.get("is_final", False)
+            is_final = (
+                task_def.get("is_final", False)
+                and (final_task_id is None or task_id == final_task_id)
+            )
             if final_task_id is not None and task_id == final_task_id:
                 is_final = True
+
+            # deliverable: True if explicitly set OR if is_final
+            # Intermediate tasks (deliverable=False) never auto-declare
+            # files from their objectives.
+            deliverable = task_def.get("deliverable", False) or is_final
 
             task = TaskItem(
                 task_id=task_id,
@@ -448,7 +467,10 @@ def _make_create_plan_callback(
                 sub_task_objective=task_def["objective"],
                 capability=task_def["capability"],
                 sub_task_dependencies=task_def.get("dependencies", []),
-                metadata={"reasoning": reasoning} if reasoning else {},
+                metadata={
+                    "reasoning": reasoning,
+                    "deliverable": deliverable,
+                },
                 parameters=task_def.get("parameters", {}),
                 status=TaskStatus.PENDING,
                 is_final=is_final,
@@ -456,11 +478,19 @@ def _make_create_plan_callback(
             plan[task_id] = task
             created_tasks.append(task)
 
-        # Ensure exactly one final task
+        # Ensure exactly one final task.
+        final_ids = {t.task_id for t in created_tasks if t.is_final}
         if final_task_id is None:
             # Assume last task is final
-            created_tasks[-1].is_final = True
             final_task_id = created_tasks[-1].task_id
+            created_tasks[-1].is_final = True
+            final_ids = {final_task_id}
+        if len(final_ids) > 1:
+            # Clamp to exactly one — the supervisor-supplied final_task_id.
+            for t in created_tasks:
+                if t.task_id != final_task_id:
+                    t.is_final = False
+            final_ids = {final_task_id}
 
         # Record the plan creation event
         await s.record_event("plan_created", {

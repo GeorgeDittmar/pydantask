@@ -1421,7 +1421,7 @@ async def test_auto_declare_from_artifact():
 
 @pytest.mark.asyncio
 async def test_auto_declare_from_objective():
-    """Auto-declare when task objective mentions a file name."""
+    """Auto-declare when task objective mentions a file name (deliverable=True)."""
     da = make_minimal_pydantask()
     task = TaskItem(
         task_id=1,
@@ -1430,7 +1430,7 @@ async def test_auto_declare_from_objective():
         capability="worker_agent",
         status=TaskStatus.COMPLETED,
         result=TaskResult(task_id=1, status=TaskStatus.COMPLETED, summary="done"),
-        metadata={},
+        metadata={"deliverable": True},  # deliverable = auto-declare fires
     )
     da._runtime_state.plan[1] = task
 
@@ -1442,6 +1442,30 @@ async def test_auto_declare_from_objective():
     assert task.metadata["output_files"] == [
         {"filename": "README.md", "mime_type": "text/markdown"}
     ]
+
+
+@pytest.mark.asyncio
+async def test_auto_declare_no_regex_for_non_deliverable():
+    """Auto-declare from objective does NOT fire for non-deliverable tasks."""
+    da = make_minimal_pydantask()
+    task = TaskItem(
+        task_id=1,
+        overall_objective=da.objective,
+        sub_task_objective="Write trainer.py to implement the algorithm",
+        capability="worker_agent",
+        status=TaskStatus.COMPLETED,
+        result=TaskResult(task_id=1, status=TaskStatus.COMPLETED, summary="done"),
+        metadata={},  # no deliverable flag
+    )
+    da._runtime_state.plan[1] = task
+
+    await da._critic_handler.handle_critic_result(
+        task, TaskQAResult(task_id=1, passed=True, reasoning="good", task_feedback="")
+    )
+
+    # No output_files should be declared — deliverable is not set
+    assert "output_files" not in task.metadata
+    assert task.metadata.get("deliverable") is not True
 
 
 @pytest.mark.asyncio
@@ -1512,3 +1536,253 @@ async def test_auto_declare_prioritizes_metadata_over_objective():
 
     assert len(task.metadata["output_files"]) == 1
     assert task.metadata["output_files"][0]["filename"] == "survey.md"
+
+
+# ---------------------------------------------------------------------------
+# Output file name matching and artifact pointer resolution
+# ---------------------------------------------------------------------------
+
+from pydantask.models import ArtifactRef
+
+
+@pytest.mark.asyncio
+async def test_auto_declare_picks_last_match_from_objective():
+    """Auto-declare picks the LAST filename match from the objective (deliverable=True)."""
+    da = make_minimal_pydantask()
+    task = TaskItem(
+        task_id=1,
+        overall_objective=da.objective,
+        sub_task_objective="Create README.md to understand the codebase and produce trainer.py",
+        capability="worker_agent",
+        status=TaskStatus.COMPLETED,
+        result=TaskResult(task_id=1, status=TaskStatus.COMPLETED, summary="done"),
+        metadata={"deliverable": True},  # deliverable = auto-declare fires
+    )
+    da._runtime_state.plan[1] = task
+
+    await da._critic_handler.handle_critic_result(
+        task, TaskQAResult(task_id=1, passed=True, reasoning="good", task_feedback="")
+    )
+
+    # Should pick trainer.py (last match), not README.md (context reference)
+    assert len(task.metadata["output_files"]) == 1
+    assert task.metadata["output_files"][0]["filename"] == "trainer.py"
+
+
+@pytest.mark.asyncio
+async def test_collect_output_files_returns_checkpoint_paths(tmp_path):
+    """_collect_output_files returns OutputFile records pointing to the
+    checkpoint artifact store, not to a copied output directory."""
+    from pydantask.tools.artifact_tools import ARTIFACT_DIRNAME
+
+    da = make_minimal_pydantask()
+
+    # Create artifacts in the checkpoint directory.
+    artifact_root = tmp_path / ARTIFACT_DIRNAME
+    artifact_root.mkdir(parents=True, exist_ok=True)
+    (artifact_root / "def456.md").write_text("Final content", encoding="utf-8")
+    (artifact_root / "abc123.md").write_text("Research content", encoding="utf-8")
+
+    # Final task (task 2) with artifact.
+    final_result = TaskResult(
+        task_id=2,
+        status=TaskStatus.COMPLETED,
+        summary="final",
+        artifacts=[
+            ArtifactRef(
+                artifact_id="sha256:def456",
+                uri="artifacts/def456.md",
+                name="final.md",
+                mime_type="text/markdown",
+                size_bytes=13,
+                sha256="def456",
+            )
+        ],
+    )
+    da._runtime_state.plan[2] = TaskItem(
+        task_id=2,
+        overall_objective=da.objective,
+        sub_task_objective="Final output",
+        capability="producer_agent",
+        status=TaskStatus.COMPLETED,
+        result=final_result,
+        is_final=True,
+    )
+
+    # Non-final deliverable task (task 1) with artifact.
+    da._runtime_state.plan[1] = TaskItem(
+        task_id=1,
+        overall_objective=da.objective,
+        sub_task_objective="Research and produce analysis.md",
+        capability="research_agent",
+        status=TaskStatus.COMPLETED,
+        result=TaskResult(
+            task_id=1,
+            status=TaskStatus.COMPLETED,
+            summary="research",
+            artifacts=[
+                ArtifactRef(
+                    artifact_id="sha256:abc123",
+                    uri="artifacts/abc123.md",
+                    name="research.md",
+                    mime_type="text/markdown",
+                    size_bytes=16,
+                    sha256="abc123",
+                )
+            ],
+        ),
+        metadata={"deliverable": True},
+    )
+
+    # Intermediate task (task 3) with artifact.
+    (artifact_root / "xyz999.md").write_text("Intermediate content", encoding="utf-8")
+    da._runtime_state.plan[3] = TaskItem(
+        task_id=3,
+        overall_objective=da.objective,
+        sub_task_objective="Scratch research",
+        capability="research_agent",
+        status=TaskStatus.COMPLETED,
+        result=TaskResult(
+            task_id=3,
+            status=TaskStatus.COMPLETED,
+            summary="scratch",
+            artifacts=[
+                ArtifactRef(
+                    artifact_id="sha256:xyz999",
+                    uri="artifacts/xyz999.md",
+                    name="scratch.md",
+                    mime_type="text/markdown",
+                    size_bytes=18,
+                    sha256="xyz999",
+                )
+            ],
+        ),
+        deliverable=False,
+    )
+
+    da.checkpoint_path = tmp_path
+    outputs = da._collect_output_files()
+
+    assert len(outputs) == 3
+    # Check that paths are inside the checkpoint directory.
+    checkpoint_str = str(tmp_path)
+    for of in outputs:
+        assert of.path.startswith(checkpoint_str)
+        assert of.category in ("deliverable", "intermediate")
+
+    # Final task should be deliverable.
+    final_of = next(o for o in outputs if o.task_id == 2)
+    assert final_of.category == "deliverable"
+    assert final_of.name == "final.md"
+
+    # Deliverable task should be deliverable.
+    deliverable_of = next(o for o in outputs if o.task_id == 1)
+    assert deliverable_of.category == "deliverable"
+    assert deliverable_of.name == "research.md"
+
+    # Intermediate task should be intermediate.
+    intermediate_of = next(o for o in outputs if o.task_id == 3)
+    assert intermediate_of.category == "intermediate"
+    assert intermediate_of.name == "scratch.md"
+
+
+@pytest.mark.asyncio
+async def test_collect_output_files_no_artifacts_returns_empty():
+    """Tasks with no artifacts produce no OutputFile records."""
+    da = make_minimal_pydantask()
+    outputs = da._collect_output_files()
+    assert outputs == []
+
+
+@pytest.mark.asyncio
+async def test_collect_output_files_deliverable_by_is_final(tmp_path):
+    """The final output task is always categorized as deliverable,
+    even without an explicit deliverable metadata flag."""
+    from pydantask.tools.artifact_tools import ARTIFACT_DIRNAME
+
+    da = make_minimal_pydantask()
+
+    artifact_root = tmp_path / ARTIFACT_DIRNAME
+    artifact_root.mkdir(parents=True, exist_ok=True)
+    (artifact_root / "aaa.md").write_text("content", encoding="utf-8")
+
+    final_result = TaskResult(
+        task_id=1,
+        status=TaskStatus.COMPLETED,
+        summary="final",
+        artifacts=[
+            ArtifactRef(
+                artifact_id="sha256:aaa",
+                uri="artifacts/aaa.md",
+                name="report.md",
+                mime_type="text/markdown",
+                size_bytes=7,
+                sha256="aaa",
+            )
+        ],
+    )
+    da._runtime_state.plan[1] = TaskItem(
+        task_id=1,
+        overall_objective=da.objective,
+        sub_task_objective="Final report",
+        capability="producer_agent",
+        status=TaskStatus.COMPLETED,
+        result=final_result,
+        is_final=True,
+        deliverable=False,  # explicitly False — but is_final should win.
+    )
+
+    da.checkpoint_path = tmp_path
+    outputs = da._collect_output_files()
+
+    assert len(outputs) == 1
+    assert outputs[0].category == "deliverable"
+
+
+@pytest.mark.asyncio
+async def test_collect_output_files_no_output_dir_copied(tmp_path):
+    """_collect_output_files does NOT copy any files — the output directory
+    should remain empty (or non-existent)."""
+    from pydantask.tools.artifact_tools import ARTIFACT_DIRNAME
+
+    da = make_minimal_pydantask()
+    output_dir = tmp_path / "output"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    artifact_root = tmp_path / ARTIFACT_DIRNAME
+    artifact_root.mkdir(parents=True, exist_ok=True)
+    (artifact_root / "aaa.md").write_text("content", encoding="utf-8")
+
+    final_result = TaskResult(
+        task_id=1,
+        status=TaskStatus.COMPLETED,
+        summary="final",
+        artifacts=[
+            ArtifactRef(
+                artifact_id="sha256:aaa",
+                uri="artifacts/aaa.md",
+                name="report.md",
+                mime_type="text/markdown",
+                size_bytes=7,
+                sha256="aaa",
+            )
+        ],
+    )
+    da._runtime_state.plan[1] = TaskItem(
+        task_id=1,
+        overall_objective=da.objective,
+        sub_task_objective="Final report",
+        capability="producer_agent",
+        status=TaskStatus.COMPLETED,
+        result=final_result,
+        is_final=True,
+    )
+
+    da.checkpoint_path = tmp_path
+
+    outputs = da._collect_output_files()
+    assert len(outputs) == 1
+
+    # No files should have been copied to output_dir.
+    assert list(output_dir.rglob("*")) == []
+
+    assert not (tmp_path / "output" / "scratch.md").exists()

@@ -213,7 +213,7 @@ async def main():
         checkpoint_dir=None,                # Optional; auto-created under _checkpoint/ if omitted
         resume_from_checkpoint=False,
         verbose_logging=False,
-        output_dir=None,                    # Optional; exports artifacts to this directory
+        output_dir=None,                    # Deprecated. Files are no longer copied to output_dir.
         supervisor_context=None,            # Optional domain context injected into supervisor prompt
         critic_context=None,                # Optional domain context injected into critic prompt
     )
@@ -258,7 +258,7 @@ All in `src/pydantask/models/models.py` (~807 lines), exported via `src/pydantas
 | `RuntimeState` | Shared mutable state passed between agents. Holds `plan`, `objective`, `capability_registry`, `completed_steps`, `next_task_id`, `runtime_steps`, `tokens_used`, `task_queue`, `knowledge_store`, `document_store`, `plan_lock`, `checkpoint_recorder`, `planning_complete`. Includes delegation methods `record_event()` and `record_task_status_event()`. `planning_complete` indicates whether planning phase is done (set by `create_plan`). |
 | `CapabilityDescription` | Metadata + implementation for a capability node. Fields: `name`, `description`, `tool_func`, `input_schema` (optional Pydantic model class). |
 | `PydanTaskRunResult` | Return type of `PydanTask.run()`: wraps `objective`, `final_result`, `plan`, `runtime_state`, `errors`, `output_files`. |
-| `OutputFile` | Record of a file exported from a run. Fields: `path`, `name`, `mime_type`, `source` ("artifact" or "workspace"), `task_id`, `artifact_id`. |
+| `OutputFile` | Metadata record for a file produced during a run. Fields: `path` (checkpoint artifact path), `name`, `mime_type`, `category` ("deliverable" or "intermediate"), `source` ("artifact" or "workspace"), `task_id`, `artifact_id`. |
 
 ### References
 
@@ -315,7 +315,7 @@ Initializes:
 | `checkpoint_dir` | `Path \| str \| None` | `None` | Checkpoint directory |
 | `resume_from_checkpoint` | `bool` | `False` | Replay from existing checkpoint |
 | `verbose_logging` | `bool` | `False` | Richer debug logging |
-| `output_dir` | `Path \| str \| None` | `None` | Export artifacts to this directory |
+| `output_dir` | `Path \| str \| None` | `None` | Deprecated. Files are no longer copied. Use `PydanTaskRunResult.output_files` for metadata. |
 | `supervisor_context` | `str \| None` | `None` | Domain context injected into supervisor prompt |
 | `critic_context` | `str \| None` | `None` | Domain context injected into critic prompt |
 
@@ -521,7 +521,7 @@ Content-addressed file store (sha256) for durable, resumable artifact storage:
 
 **Auto-detection for binary content**: `put_artifact` automatically detects whether content is text (UTF-8) or base64-encoded binary. If the content decodes as valid base64 AND the result is NOT valid UTF-8, it's treated as binary content.
 
-**File export flow**: Agents use `put_artifact` to store files (written to checkpoint directory's `artifacts/`). The supervisor calls `declare_output_file(task_id=N, filename="report.md")` to mark a task's result for export. At run end, `_write_declared_outputs()` copies the artifacts to `output_dir/` with human-readable names.
+**Artifact collection flow**: Agents use `put_artifact` to store files (written to checkpoint directory's `artifacts/`). At run end, `_collect_output_files()` scans all tasks' artifact metadata and returns `OutputFile` records with checkpoint paths and `deliverable`/`intermediate` categories. Files are **not** copied — the user is expected to read or copy them from the checkpoint store using the returned paths.
 
 Artifact root: checkpoint directory's `artifacts/` subfolder when checkpointing is enabled; otherwise falls back to `tools/tmp_files/artifacts/`.
 
@@ -779,10 +779,9 @@ Each component receives a `context_resolver` callable and checkpoint delegation 
 
 ### Output Export
 
-When `output_dir` is configured:
-- `_write_declared_outputs()`: writes supervisor-declared output files (via `declare_output_file` tool).
-- `_export_outputs()`: exports agent-produced artifacts to the output directory.
-- `PydanTaskRunResult.output_files` contains `OutputFile` records for all exported files.
+Output handling:
+- `_collect_output_files()`: scans all tasks' artifacts, assigns `deliverable`/`intermediate` categories, and returns `OutputFile` records with checkpoint paths. No files are copied.
+- `PydanTaskRunResult.output_files` contains `OutputFile` metadata records for all produced artifacts.
 - Name collisions are resolved with numeric suffixes.
 
 ### Auto-declare Output Files
@@ -793,4 +792,4 @@ Even if the supervisor forgets to call `declare_output_file`, completed tasks ar
 2. **Artifacts** — if the agent used `put_artifact()` + `attach_artifact_to_result()`, the artifact name is extracted.
 3. **Objective extraction** — a regex pattern matches file names in task objectives (e.g. "write trainer.py" → `trainer.py`).
 
-Auto-declaration happens in `CriticHandler.handle_critic_result()` right when a task passes QA and becomes `COMPLETED`. It sets `task.metadata["output_files"]` which `_write_declared_outputs()` picks up at run completion. Duplicate declarations are avoided.
+Auto-declaration happens in `CriticHandler.handle_critic_result()` right when a task passes QA and becomes `COMPLETED`. It sets `task.metadata["output_files"]` for reference. The `_collect_output_files()` method categorizes all artifacts based on the `deliverable` metadata flag (set by `create_plan` or `mark_final_task`). Duplicate declarations are avoided.

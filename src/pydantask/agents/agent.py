@@ -195,7 +195,9 @@ class PydanTask:
                 checkpoint when starting the orchestrator.
             verbose_logging: If ``True``, log richer debugging information during
                 execution.
-            output_dir: Optional directory to export all produced artifacts and
+            output_dir: Deprecated. Kept for backwards compatibility. Files are no
+                longer copied to an output directory; use
+                ``PydanTaskRunResult.output_files`` for metadata about artifacts.
                 workspace files to. When configured, ``PydanTaskRunResult.output_files``
                 will contain paths to all exported files.
             supervisor_context: Additional domain context or rules injected into the
@@ -235,7 +237,6 @@ class PydanTask:
         self.output_dir: Path | None = None
         if output_dir is not None:
             self.output_dir = Path(output_dir)
-            self.output_dir.mkdir(parents=True, exist_ok=True)
         # self.output_type = output_type
         self.planning_mode = ""
         self.seed_plan: Union[Plan, None] = None
@@ -1804,234 +1805,125 @@ Instructions:
         """Delegate to :class:`Scheduler.build_deadlock_report`."""
         return self._scheduler.build_deadlock_report(ctx, decision)
 
-    def _resolve_artifact_path(self, ref: ArtifactRef) -> Path | None:
-        """Resolve the on-disk path of an artifact ref.
+    def _collect_output_files(self) -> list[OutputFile]:
+        """Collect metadata about all artifacts produced during the run.
 
-        Checks the checkpoint artifact directory first, then falls back to the
-        default tools tmp_files directory.
-        """
-        # Try checkpoint directory first.
-        if self.checkpoint_path is not None:
-            cp_root = self.checkpoint_path / ARTIFACT_DIRNAME
-            # Try the URI-based path.
-            uri_path = cp_root / ref.uri
-            if uri_path.exists():
-                return uri_path
-            # Try extracting the hash from artifact_id.
-            if ref.sha256:
-                for ext in (".json", ".md", ".txt", ".yaml", ".csv", ".bin"):
-                    candidate = cp_root / (ref.sha256 + ext)
-                    if candidate.exists():
-                        return candidate
+        Instead of copying files to an output directory, this method scans all
+        tasks' artifact metadata and returns ``OutputFile`` records pointing to
+        the checkpoint store. Each file is categorized as:
 
-        # Fall back to the default tools tmp_files artifact directory.
-        fallback_root = DEFAULT_DIR / ARTIFACT_DIRNAME
-        if ref.uri:
-            uri_path = fallback_root / ref.uri
-            if uri_path.exists():
-                return uri_path
-        if ref.sha256:
-            for ext in (".json", ".md", ".txt", ".yaml", ".csv", ".bin"):
-                candidate = fallback_root / (ref.sha256 + ext)
-                if candidate.exists():
-                    return candidate
-            # Try glob for any extension.
-            matches = list(fallback_root.glob(ref.sha256 + ".*"))
-            if matches:
-                return matches[0]
+        - **``deliverable``** — the final output task or tasks explicitly marked
+          ``deliverable=True`` during planning (via ``create_plan`` or
+          ``mark_final_task``).
+        - **``intermediate``** — all other tasks' artifacts.
 
-        return None
-
-    def _read_artifact_meta(self, artifact_path: Path) -> dict[str, Any] | None:
-        """Read the .meta.json file alongside an artifact, if it exists."""
-        meta_path = artifact_path.parent / (artifact_path.stem + ".meta.json")
-        if meta_path.exists():
-            try:
-                return json.loads(meta_path.read_text(encoding="utf-8"))
-            except Exception:
-                pass
-        return None
-
-    def _write_to_output_dir(
-        self, content: str | Path, name: str, seen_names: dict[str, int]
-    ) -> str:
-        """Write content or copy a file to the output directory, handling name collisions.
-
-        Args:
-            content: A string to write, or a Path to copy from.
-            name: The destination filename.
-            seen_names: Tracking dict for name collisions.
+        The user is expected to read or copy files themselves using the returned
+        paths (which are within the checkpoint artifact directory).
 
         Returns:
-            The absolute path of the destination file.
+            A list of :class:`OutputFile` metadata records.
         """
-        dest = self.output_dir / name
-        if not dest.exists():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if isinstance(content, str):
-                dest.write_text(content, encoding="utf-8")
-            else:
-                dest.write_bytes(content.read_bytes())
-            return str(dest.resolve())
-
-        # Collision — append a numeric suffix.
-        stem = dest.stem
-        suffix = dest.suffix
-        counter = seen_names.get(name, 1) + 1
-        seen_names[name] = counter
-        while True:
-            new_name = f"{stem}_{counter}{suffix}"
-            new_dest = self.output_dir / new_name
-            if not new_dest.exists():
-                new_dest.parent.mkdir(parents=True, exist_ok=True)
-                if isinstance(content, str):
-                    new_dest.write_text(content, encoding="utf-8")
-                else:
-                    new_dest.write_bytes(content.read_bytes())
-                return str(new_dest.resolve())
-            counter += 1
-            seen_names[name] = counter
-
-    def _copy_to_output_dir(self, src: Path, name: str, seen_names: dict[str, int]) -> str:
-        """Copy a file to the output directory, handling name collisions.
-
-        Returns the absolute path of the destination file.
-        """
-        return self._write_to_output_dir(src, name, seen_names)
-
-    async def _export_outputs(self) -> list[OutputFile]:
-        """Export agent-produced artifacts to the output directory.
-
-        This handles files stored via the ``put_artifact`` tool. For supervisor-
-        declared output files, see :meth:`_write_declared_outputs`.
-
-        Returns:
-            A list of :class:`OutputFile` records describing each exported file.
-        """
-        if self.output_dir is None:
-            return []
-
-        # Collect already-declared file names to avoid duplicates.
-        declared_names: set[str] = set()
-        for task in self._runtime_state.plan.values():
-            file_decls = task.metadata.get("output_files")
-            if isinstance(file_decls, list):
-                for decl in file_decls:
-                    if isinstance(decl, dict) and decl.get("filename"):
-                        declared_names.add(decl["filename"])
-
         outputs: list[OutputFile] = []
-        seen_names: dict[str, int] = {}
 
-        # Collect artifacts from completed tasks.
-        completed_tasks = [
-            t
-            for t in self._runtime_state.plan.values()
-            if t.status == TaskStatus.COMPLETED and t.result is not None
-        ]
-        for task in completed_tasks:
-            if not task.result.artifacts:
+        # Determine the final output task ID by scanning the plan for is_final.
+        final_task_id: int | None = None
+        for t in self._runtime_state.plan.values():
+            if getattr(t, "is_final", False):
+                final_task_id = t.task_id
+                break
+
+        seen: set[str] = set()  # (task_id, artifact_id) dedup
+
+        for task in self._runtime_state.plan.values():
+            if not task.result or not task.result.artifacts:
                 continue
+
+            # Determine category.
+            is_deliverable = task.metadata.get("deliverable", False)
+            is_final = task.task_id == final_task_id
+            if is_final:
+                is_deliverable = True
+            category: Literal["deliverable", "intermediate"] = (
+                "deliverable" if is_deliverable else "intermediate"
+            )
+
             for ref in task.result.artifacts:
-                artifact_path = self._resolve_artifact_path(ref)
+                dedup_key = f"{task.task_id}:{ref.artifact_id}"
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+
+                # Resolve artifact path in checkpoint store.
+                # Note: ref.uri is relative to the checkpoint root (e.g.
+                # "artifacts/a1b2c3d4.md"), not to the artifacts subdir.
+                artifact_path: Path | None = None
+                if self.checkpoint_path is not None:
+                    cp_root = self.checkpoint_path / ARTIFACT_DIRNAME
+                    # Try URI-based path.
+                    if ref.uri:
+                        uri_path = self.checkpoint_path / ref.uri
+                        if uri_path.exists():
+                            artifact_path = uri_path
+                    # Try sha256-based path.
+                    if artifact_path is None and ref.sha256:
+                        for ext in (".json", ".md", ".txt", ".yaml", ".csv", ".bin"):
+                            candidate = cp_root / (ref.sha256 + ext)
+                            if candidate.exists():
+                                artifact_path = candidate
+                                break
+                    if artifact_path is None and ref.sha256:
+                        matches = list(cp_root.glob(ref.sha256 + ".*"))
+                        if matches:
+                            artifact_path = matches[0]
+
                 if artifact_path is None or not artifact_path.exists():
-                    continue
+                    # Fall back to default tools tmp_files directory.
+                    fallback_root = DEFAULT_DIR / ARTIFACT_DIRNAME
+                    if ref.uri:
+                        # ref.uri is relative to the artifact store root,
+                        # not to ARTIFACT_DIRNAME.
+                        uri_path = DEFAULT_DIR / ref.uri
+                        if uri_path.exists():
+                            artifact_path = uri_path
+                    if artifact_path is None and ref.sha256:
+                        for ext in (".json", ".md", ".txt", ".yaml", ".csv", ".bin"):
+                            candidate = fallback_root / (ref.sha256 + ext)
+                            if candidate.exists():
+                                artifact_path = candidate
+                                break
+                    if artifact_path is None and ref.sha256:
+                        matches = list(fallback_root.glob(ref.sha256 + ".*"))
+                        if matches:
+                            artifact_path = matches[0]
 
-                # Use the meta.json name, falling back to the ArtifactRef name.
-                meta = self._read_artifact_meta(artifact_path)
-                if meta and meta.get("name"):
-                    name = meta["name"]
-                elif ref.name:
-                    name = ref.name
-                else:
-                    name = artifact_path.name
-
-                # Skip if already handled by a supervisor declaration.
-                if name in declared_names:
-                    continue
-
-                dest_path = self._copy_to_output_dir(artifact_path, name, seen_names)
-                outputs.append(OutputFile(
-                    path=dest_path,
-                    name=name,
-                    mime_type=ref.mime_type,
-                    source="artifact",
-                    task_id=task.task_id,
-                    artifact_id=ref.artifact_id,
-                ))
-
-        return outputs
-
-    async def _write_declared_outputs(self) -> list[OutputFile]:
-        """Write supervisor-declared output files to the output directory.
-
-        The supervisor calls ``declare_output_file(task_id, filename)`` to mark
-        a completed task's result as a file. The source can be:
-        1. An artifact attached to the task (resolved to disk, copied with the
-           human-readable filename).
-        2. Inline ``detailed_output`` text (written directly).
-
-        Returns:
-            A list of :class:`OutputFile` records describing each written file.
-        """
-        if self.output_dir is None:
-            return []
-
-        outputs: list[OutputFile] = []
-        seen_names: dict[str, int] = {}
-
-        for task in self._runtime_state.plan.values():
-            file_decls = task.metadata.get("output_files")
-            if not isinstance(file_decls, list) or not file_decls:
-                continue
-            for decl in file_decls:
-                if not isinstance(decl, dict):
-                    continue
-                filename = decl.get("filename")
-                mime_type = decl.get("mime_type", "text/plain")
-                if not filename:
-                    continue
-
-                # Priority 1: use an artifact if one is attached to this task.
-                artifact_src: Path | None = None
-                if task.result and task.result.artifacts:
-                    for ref in task.result.artifacts:
-                        resolved = self._resolve_artifact_path(ref)
-                        if resolved and resolved.exists():
-                            artifact_src = resolved
-                            break
-
-                    if artifact_src:
-                        dest_path = self._write_to_output_dir(
-                            artifact_src, filename, seen_names
-                        )
-                        outputs.append(OutputFile(
-                            path=dest_path,
-                            name=filename,
-                            mime_type=mime_type,
-                            source="artifact",
-                            task_id=task.task_id,
-                        ))
-                        continue
-
-                # Priority 2: write inline detailed_output.
-                content = task.result.detailed_output if task.result else ""
-                if not content or not content.strip():
+                if artifact_path is None or not artifact_path.exists():
                     logger.warning(
-                        f"Task {task.task_id} has no content for declared output "
-                        f"file '{filename}'. Skipping."
+                        f"Task {task.task_id}: artifact '{ref.artifact_id}' "
+                        f"not found on disk. Skipping metadata record."
                     )
                     continue
 
-                dest_path = self._write_to_output_dir(
-                    content, filename, seen_names
-                )
+                # Determine filename.
+                name: str = ref.name or artifact_path.name
+                if name == artifact_path.name and ref.name is None:
+                    # Try sidecar metadata.
+                    meta_path = artifact_path.parent / (artifact_path.stem + ".meta.json")
+                    if meta_path.exists():
+                        try:
+                            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                            if meta.get("name"):
+                                name = meta["name"]
+                        except Exception:
+                            pass
+
                 outputs.append(OutputFile(
-                    path=dest_path,
-                    name=filename,
-                    mime_type=mime_type,
-                    source="workspace",
+                    path=str(artifact_path.resolve()),
+                    name=name,
+                    mime_type=ref.mime_type or "text/plain",
+                    category=category,
+                    source="artifact",
                     task_id=task.task_id,
+                    artifact_id=ref.artifact_id,
                 ))
 
         return outputs
@@ -2115,8 +2007,17 @@ Instructions:
             )
 
             if supervisor_response.all_tasks_completed:
-                # Deterministic guardrail: do not allow "completion" unless the
-                # task marked as final is actually COMPLETED.
+                # Completion guardrail: after the scheduler pass, all tasks are
+                # either terminal or ready for execution.  When the supervisor
+                # declares `all_tasks_completed=True`, it has chosen not to run
+                # any more tasks — meaning any remaining non-terminal task is
+                # one the supervisor missed.  We verify:
+                #   1. At least one is_final task exists.
+                #   2. The canonical final task (highest task_id) is completed
+                #      with a result.
+                #   3. No orphaned non-terminal tasks remain.
+                # Orphans are reported to the supervisor via the scheduler
+                # report so it can cancel or re-execute them.
                 final_tasks = [
                     t
                     for t in runtime_state.plan.values()
@@ -2126,29 +2027,42 @@ Instructions:
                 completion_ok = True
                 reasons: list[str] = []
 
+                # --- 1. Must have at least one final task ---
                 if not final_tasks:
                     completion_ok = False
                     reasons.append("no task is marked Final: True")
-                elif len(final_tasks) > 1:
-                    completion_ok = False
-                    reasons.append(
-                        f"multiple tasks are marked Final: True ({[t.task_id for t in final_tasks]})"
-                    )
                 else:
-                    ft = final_tasks[0]
-                    if ft.status != TaskStatus.COMPLETED:
+                    # --- 2. Canonical final task must be done ---
+                    canonical = max(final_tasks, key=lambda t: t.task_id)
+                    if not Scheduler.is_terminal_status(canonical.status):
                         completion_ok = False
                         reasons.append(
-                            f"final task {ft.task_id} status is {ft.status.value!r} (expected 'completed')"
+                            f"final task {canonical.task_id} status is "
+                            f"{canonical.status.value!r} (not terminal)"
                         )
-                    if ft.result is None:
+                    if canonical.result is None:
                         completion_ok = False
-                        reasons.append(f"final task {ft.task_id} has no TaskResult")
+                        reasons.append(
+                            f"final task {canonical.task_id} has no TaskResult"
+                        )
 
+                # --- 3. Check for orphaned non-terminal tasks ---
+                orphans = [
+                    t for t in runtime_state.plan.values()
+                    if not Scheduler.is_terminal_status(t.status)
+                ]
+
+                if orphans:
+                    orphan_list = ", ".join(
+                        f"#{t.task_id} ({t.status.value!r})" for t in orphans
+                    )
+                    reasons.append(f"orphans: {orphan_list}")
+
+                # --- Act on findings ---
                 if not completion_ok:
                     msg = (
-                        "Supervisor returned all_tasks_completed=True, but completion invariants "
-                        f"are not met: {', '.join(reasons)}. Overriding to continue."
+                        "Supervisor returned all_tasks_completed=True, but completion "
+                        f"invariants not met: {', '.join(reasons)}. Overriding to continue."
                     )
                     logger.warning(msg)
                     self._last_scheduler_report = (
@@ -2157,13 +2071,33 @@ Instructions:
                         + msg
                     ).strip()
 
-                    # Treat this as a no-progress cycle so we eventually fail-safe.
+                    # --- Orphan notification for supervisor ---
+                    if orphans:
+                        orphan_details = "\n".join(
+                            f"  - Task #{t.task_id} ({t.status.value!r}): {t.sub_task_objective}"
+                            for t in orphans
+                        )
+                        orphan_notice = (
+                            f"\n\n⚠️ ORPHAN DETECTION — supervisor must review:\n"
+                            f"The supervisor declared all_tasks_completed=True, but "
+                            f"{len(orphans)} task(s) are still non-terminal and were "
+                            f"not handled:\n\n"
+                            f"{orphan_details}\n\n"
+                            f"Action required: For each orphan, either\n"
+                            f"  1. **Cancel it** (if no longer needed) via `cancel_task`, or\n"
+                            f"  2. **Execute it** (if it was accidentally missed) by "
+                            f"including it in `tasks_to_execute`.\n\n"
+                            f"Do NOT re-declare `all_tasks_completed=True` while orphans exist.\n"
+                        )
+                        self._last_scheduler_report += orphan_notice
+
                     no_progress_cycles += 1
                     if self.checkpoint:
                         await self._checkpoint_state(runtime_state)
                     runtime_state.runtime_steps += 1
                     step_count += 1
                     continue
+
 
                 logger.info(
                     "--- Supervisor declared completion and final task is completed. Ending execution loop. ---"
@@ -2248,10 +2182,11 @@ Instructions:
             runtime_state.runtime_steps += 1
             step_count += 1
 
-        # Write supervisor-declared output files and export agent-produced artifacts.
-        declared_files = await self._write_declared_outputs()
-        artifact_files = await self._export_outputs()
-        output_files = declared_files + artifact_files
+        # Select final result first so _select_final_result can use it.
+        final_result = self._select_final_result(runtime_state)
+
+        # Collect metadata about all produced artifacts (no file copying).
+        output_files = self._collect_output_files()
 
         return_result = PydanTaskRunResult(
             objective=self.objective,
