@@ -1786,3 +1786,154 @@ async def test_collect_output_files_no_output_dir_copied(tmp_path):
     assert list(output_dir.rglob("*")) == []
 
     assert not (tmp_path / "output" / "scratch.md").exists()
+
+
+# ---------------------------------------------------------------------------
+# Artifact MIME → extension mapping
+# ---------------------------------------------------------------------------
+
+from pydantask.tools.artifact_tools import _ext_for_mime
+
+
+@pytest.mark.parametrize(
+    "mime_type,expected_ext",
+    [
+        # Text / code
+        ("text/x-python", ".py"),
+        ("text/x-sh", ".sh"),
+        ("text/x-bash", ".sh"),
+        ("text/x-c", ".c"),
+        ("text/x-c++", ".cpp"),
+        ("text/x-java", ".java"),
+        ("text/x-go", ".go"),
+        ("text/x-rust", ".rs"),
+        ("text/x-sql", ".sql"),
+        ("text/html", ".html"),
+        ("text/css", ".css"),
+        ("text/javascript", ".js"),
+        ("text/yaml", ".yaml"),
+        ("text/xml", ".xml"),
+        ("text/markdown", ".md"),
+        ("text/md", ".md"),
+        ("text/plain", ".txt"),
+        ("text/tab-separated-values", ".tsv"),
+        # Application types
+        ("application/json", ".json"),
+        ("application/yaml", ".yaml"),
+        ("application/xml", ".xml"),
+        ("application/javascript", ".js"),
+        ("application/typescript", ".ts"),
+        ("application/pdf", ".pdf"),
+        ("application/zip", ".zip"),
+        ("application/gzip", ".gz"),
+        ("application/x-tar", ".tar"),
+        ("application/csv", ".csv"),
+        ("application/rtf", ".rtf"),
+        ("application/vnd.ms-excel", ".xls"),
+        (
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ".xlsx",
+        ),
+        ("application/vnd.ms-word", ".doc"),
+        (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ".docx",
+        ),
+        ("application/vnd.ms-powerpoint", ".ppt"),
+        # Images
+        ("image/png", ".png"),
+        ("image/jpeg", ".jpg"),
+        ("image/gif", ".gif"),
+        ("image/svg+xml", ".svg"),
+        ("image/webp", ".webp"),
+        ("image/bmp", ".bmp"),
+        ("image/tiff", ".tiff"),
+        ("image/ico", ".ico"),
+        # Fallbacks
+        ("text/foo", ".txt"),  # unknown text/* → .txt
+        ("application/octet-stream", ".bin"),  # unknown binary → .bin
+    ],
+)
+def test_ext_for_mime_mapping(mime_type: str, expected_ext: str):
+    """_ext_for_mime should return the correct extension for common MIME types."""
+    assert _ext_for_mime(mime_type) == expected_ext
+
+
+# ---------------------------------------------------------------------------
+# PydanTaskRunResult convenience properties
+# ---------------------------------------------------------------------------
+
+from pydantask.models import OutputFile, PydanTaskRunResult
+
+
+def test_run_result_deliverables_property(runtime_state):
+    """PydanTaskRunResult.deliverables filters to category='deliverable'."""
+    of_deliverable = OutputFile(
+        path="/a/b/c.py",
+        name="code.py",
+        mime_type="text/x-python",
+        category="deliverable",
+        source="artifact",
+        task_id=1,
+        artifact_id="sha256:abc",
+    )
+    of_intermediate = OutputFile(
+        path="/a/b/c.md",
+        name="research.md",
+        mime_type="text/markdown",
+        category="intermediate",
+        source="artifact",
+        task_id=2,
+        artifact_id="sha256:def",
+    )
+    result = PydanTaskRunResult(
+        objective="test",
+        plan={},
+        runtime_state=runtime_state,
+        output_files=[of_deliverable, of_intermediate],
+    )
+    assert result.deliverables == [of_deliverable]
+    assert len(result.deliverables) == 1
+
+
+def test_run_result_intermediate_files_property(runtime_state):
+    """PydanTaskRunResult.intermediate_files filters to category='intermediate'."""
+    of_deliverable = OutputFile(
+        path="/a/b/c.py",
+        name="code.py",
+        mime_type="text/x-python",
+        category="deliverable",
+        source="artifact",
+        task_id=1,
+        artifact_id="sha256:abc",
+    )
+    of_intermediate = OutputFile(
+        path="/a/b/c.md",
+        name="research.md",
+        mime_type="text/markdown",
+        category="intermediate",
+        source="artifact",
+        task_id=2,
+        artifact_id="sha256:def",
+    )
+    result = PydanTaskRunResult(
+        objective="test",
+        plan={},
+        runtime_state=runtime_state,
+        output_files=[of_deliverable, of_intermediate],
+    )
+    assert result.intermediate_files == [of_intermediate]
+    assert len(result.intermediate_files) == 1
+
+
+def test_run_result_both_properties_empty(runtime_state):
+    """When output_files is empty, both properties return empty lists."""
+    result = PydanTaskRunResult(
+        objective="test",
+        plan={},
+        runtime_state=runtime_state,
+        output_files=[],
+    )
+    assert result.deliverables == []
+    assert result.intermediate_files == []
+

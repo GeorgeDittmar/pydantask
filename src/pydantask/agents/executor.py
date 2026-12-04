@@ -314,8 +314,6 @@ class TaskExecutor:
         We intentionally keep this short; the sub-agent should reconstruct its
         progress using task metadata (scratch notes / checkpoints).
         """
-        objective = self._get_objective()
-
         checkpoint = step.metadata.get("scratch_notes", "")
         checkpoint_preview = checkpoint
         if len(checkpoint_preview) > 6_000:
@@ -330,9 +328,6 @@ Task:
 - task_id: {step.task_id}
 - capability: {step.capability}
 - sub_task_objective: {step.sub_task_objective}
-
-Overall objective:
-{objective}
 
 Checkpoint / scratch notes saved so far (authoritative):
 {checkpoint_preview if checkpoint_preview else '<none>'}
@@ -515,17 +510,18 @@ Error that triggered recovery (for debugging only):
         # Options are to keep this as a default agent thats just available like the supervisor and critic agents OR make it be something that 
         # the users have to provide if they want to synthesize. Having this be almost like a primative, could be useful.
         if step.capability == "producer_agent":
-            objective = self._get_objective()
-
             user_prompt = f"""
-            Overall objective:
-            {objective}
+            You are the final synthesis agent. Your ONLY task is:
+            {step.sub_task_objective}
 
-            You are the final synthesis agent.
             - First, call `list_completed_tasks` to see all completed upstream tasks.
-            - For each task that is relevant to the objective (especially research tasks), call `get_task_result(task_id=...)`.
-            - THEN, write a single, coherent comparative analysis answering the objective.
-            - You MUST explicitly integrate evidence from ALL relevant completed tasks (e.g. Task 1 and Task 2 in this run).
+            - For each task that is relevant to this sub-task, call `get_task_result(task_id=...)`.
+            - THEN, produce the output specified in your sub-task above.
+            - You MUST explicitly integrate evidence from relevant completed tasks.
+
+            IMPORTANT: Produce ONLY what your sub-task objective specifies. Do NOT create
+            additional deliverables beyond what was asked. If your task says "write a report",
+            produce the report — not code, not README, not anything else.
             """
 
             if _feedback_for_agent:
@@ -545,6 +541,10 @@ Error that triggered recovery (for debugging only):
                     """
         else:
             task_view: dict[str, Any] = step.model_dump(mode="json")
+            # Strip overall_objective to prevent sub-agents from trying to
+            # accomplish the full mission. They should only execute their
+            # own sub-task objective.
+            task_view.pop("overall_objective", None)
             params = task_view.pop("parameters", None)
             if isinstance(params, dict) and params:
                 keys = sorted(list(params.keys()))
@@ -554,15 +554,13 @@ Error that triggered recovery (for debugging only):
 
             task_json = json.dumps(task_view, indent=2, ensure_ascii=False)
 
-            objective = self._get_objective()
-
             user_prompt = f"""
-                You are executing TaskItem:
+            You are executing TaskItem:
 
             {task_json}
 
-                Overall objective:
-                {objective}
+                Sub-task objective:
+                {step.sub_task_objective}
 
                 """
             if _feedback_for_agent:
@@ -575,6 +573,8 @@ Error that triggered recovery (for debugging only):
             user_prompt += """
 
             ONLY act on this sub-task and any feedback. Do not re-plan or change the task.
+            Do NOT attempt to accomplish the overall mission — that is the supervisor's job.
+            Your job is to execute the sub-task objective above and return a TaskResult.
             """
         task_deps = TaskRunDeps(runtime_state=runtime_state, task=step)
 

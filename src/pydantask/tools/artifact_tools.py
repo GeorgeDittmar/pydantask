@@ -196,18 +196,75 @@ def _safe_name(name: str | None) -> str | None:
     return name[:120] if name else None
 
 
+# Reverse lookup: common MIME types → extensions.
+# Kept as a lookup table so every well-known MIME gets the right extension.
+_MIME_TO_EXT: dict[str, str] = {
+    # Text / code
+    "text/markdown": ".md",
+    "text/md": ".md",
+    "text/plain": ".txt",
+    "text/html": ".html",
+    "text/css": ".css",
+    "text/javascript": ".js",
+    "text/x-python": ".py",
+    "text/x-sh": ".sh",
+    "text/x-bash": ".sh",
+    "text/x-c": ".c",
+    "text/x-c++": ".cpp",
+    "text/x-java": ".java",
+    "text/x-go": ".go",
+    "text/x-rust": ".rs",
+    "text/x-sql": ".sql",
+    "text/x-yaml": ".yaml",
+    "text/xml": ".xml",
+    "text/rtf": ".rtf",
+    "text/tab-separated-values": ".tsv",
+    # Application types
+    "application/json": ".json",
+    "application/yaml": ".yaml",
+    "text/yaml": ".yaml",
+    "application/xml": ".xml",
+    "application/javascript": ".js",
+    "application/typescript": ".ts",
+    "application/pdf": ".pdf",
+    "application/rtf": ".rtf",
+    "application/zip": ".zip",
+    "application/gzip": ".gz",
+    "application/x-tar": ".tar",
+    "application/vnd.ms-excel": ".xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.ms-word": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.ms-powerpoint": ".ppt",
+    # Data
+    "text/csv": ".csv",
+    "application/csv": ".csv",
+    # Images
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/svg+xml": ".svg",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+    "image/tiff": ".tiff",
+    "image/ico": ".ico",
+}
+
+
 def _ext_for_mime(mime_type: str) -> str:
     mt = (mime_type or "").lower().strip()
-    if mt in {"application/json"}:
-        return ".json"
-    if mt in {"text/markdown", "text/md"}:
-        return ".md"
+    ext = _MIME_TO_EXT.get(mt)
+    if ext:
+        return ext
+    # Fallback: try Python's mimetypes module for anything we don't know
+    guessed, _ = mimetypes.guess_type(f"file{mt}")
+    if guessed:
+        ext = mimetypes.guess_extension(guessed)
+        if ext:
+            return ext
+    # Last resort: return .txt for unknown text/ types, .bin for everything else
     if mt.startswith("text/"):
         return ".txt"
-    if mt in {"application/yaml", "text/yaml"}:
-        return ".yaml"
-    if mt in {"text/csv", "application/csv"}:
-        return ".csv"
     return ".bin"
 
 

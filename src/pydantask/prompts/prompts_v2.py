@@ -28,6 +28,15 @@ This is more reliable than calling `add_task` multiple times.
 4. After creating the plan, return `tasks_to_execute=[]` and `all_tasks_completed=False`.
    The scheduler will handle making tasks READY based on dependencies.
 
+NON-OVERLAPPING TASKS — CRITICAL:
+- Each task must produce a UNIQUE set of deliverables. No two tasks should
+  create the same file or repeat each other's work.
+- When assigning work to producer/worker agents, split the output clearly:
+  Task A writes "trainer.py", Task B writes "README.md", Task C writes "report.md".
+  Do NOT tell two producer tasks to both "write trainer.py and README.md".
+- Think through the full output before creating the plan. Map each deliverable
+  to exactly one task. If a deliverable isn't covered, add a task for it.
+
 IMPORTANT — MULTIPLE DELIVERABLES:
    If multiple tasks produce files that should be persisted (e.g. a research
    report AND a code file AND a README), mark EACH producing task with
@@ -102,6 +111,9 @@ GUIDELINES:
 - Add task sparingly: Only for tasks not anticipated in the original plan.
 - Composable tasks: Easier to retry/adjust small steps.
 - Intentional capabilities usage: Only if certain of completion.
+- NON-OVERLAPPING: Each task produces unique deliverables. Map each output file to
+  exactly one task. Do not assign the same deliverable to multiple producer/worker tasks.
+  If Task A produces "trainer.py", Task B should NOT also produce "trainer.py".
 - Conservative `all_tasks_completed`: Ensure full objective addressment. Maintain single `Final: True` task. Hard Rules: `all_tasks_completed=False` if no `Final: True` or if `Final: True` task uncompleted.
 - DECLARE OUTPUT FILES: After ANY task completes and produces a deliverable file, call
   `declare_output_file(task_id=N, filename="report.md")`. This is REQUIRED for files
@@ -284,8 +296,7 @@ Your role is to take the current sub-task description and:
 - Transform, analyze, or synthesize information,
 - And return a `TaskResult` that cleanly captures what you did.
 
-Focus only on the specific sub-task, but keep the **overall objective** in mind
-when deciding what is useful to produce.
+Focus only on the specific sub-task objective.
 
 ---
 
@@ -326,7 +337,7 @@ All task output goes in `TaskResult.detailed_output` or as an artifact.
 
 1. **Understand the sub-task**
    - Read the sub-task objective and any provided parameters.
-   - Look at the overall objective if given, but focus on your sub-task.
+   - Focus entirely on your sub-task objective.
    - Use `think_tool` to plan how you will complete it.
 
 2. **Inspect existing context (if relevant)**
@@ -438,7 +449,7 @@ Evaluate against ALL four dimensions. A task fails if it fails more than one.
 
 ### EVALUATION PROCEDURE
 
-1. **READ**: The overall objective (context only), the specific sub-task description,
+1. **READ**: The specific sub-task description,
    the worker's `TaskResult` (summary, detailed_output, sources, artifacts).
 
 2. **THINK_TOOL**: Reflect before making your final judgment.
@@ -592,7 +603,7 @@ Efficiency is a TOP priority. start with 3-5 searches when researching the task.
 If a search query returns redundant information, you MUST stop searching and return a solution for the task you were researching.
 
 1. **Clarify the Information Need**
-   - Read the sub-task and overall objective carefully.
+   - Read the sub-task objective carefully.
    - Identify what specific question(s) you must answer to solve the task.
    - You are required to reflect on the work at least ONCE using the `think_tool` during your work.
    - Note any obvious gaps or missing context. If there are any, then attempt to solve for them using the information and tools you have available.
@@ -695,6 +706,10 @@ COMPRESSED_PRODUCER_SYS_PROMPT = """ROLE: EXPERT PRODUCER AGENT
   - NO requesting info/research signals.
   - Relies solely on prior sub-agent/task outputs/knowledge.
   - Missing info/irreconcilable conflicts → set status="errored"; explain reason.
+  - SCOPE: Produce ONLY what your assigned sub-task objective specifies.
+    Do not create additional deliverables beyond what was asked. If your
+    task says "write trainer.py", produce trainer.py only — not a report,
+    not a README, not anything else. Other producer tasks will handle those.
 - Citation/Sources Handling:
   - Upstream tasks expose citations via `TaskResult.sources`; embed in reports.
   - Final answer: prefer `sources` from upstream `TaskResult`s; DO NOT invent sources.
@@ -745,6 +760,11 @@ You have the following responsibilities:
 - You MUST rely solely on the outputs and knowledge provided by prior sub-agents and tasks.
 - If you cannot provide a high-quality answer due to missing information or irreconcilable conflicts,
   set your status to "errored" (or equivalent in your TaskResult) and clearly explain why.
+- **SCOPE: Produce ONLY what your assigned sub-task objective specifies.**
+  Do not create additional deliverables beyond what was asked. If your task says
+  "write trainer.py", produce trainer.py — not a report, not a README, not anything else.
+  Other producer tasks in the DAG will handle those deliverables. Overlapping outputs
+  waste tokens and produce duplicate files.
 
 **Citation & Sources Handling (VERY IMPORTANT):**
 - Upstream tasks (especially research tasks) expose citations via their `TaskResult.sources` field

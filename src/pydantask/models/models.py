@@ -672,6 +672,16 @@ class PydanTaskRunResult(BaseModel):
         description="Metadata about artifacts produced during the run (checkpoint paths, categories).",
     )
 
+    @property
+    def deliverables(self) -> list[OutputFile]:
+        """Deliverable files — the production outputs meant for the user."""
+        return [f for f in self.output_files if f.category == "deliverable"]
+
+    @property
+    def intermediate_files(self) -> list[OutputFile]:
+        """Intermediate files — research reports and scaffolding artifacts."""
+        return [f for f in self.output_files if f.category == "intermediate"]
+
 
 class TaskRunDeps(BaseModel):
     runtime_state: RuntimeState
