@@ -21,6 +21,7 @@ dependencies = [
     "pydantic>=2.12.5",
     "pydantic-ai>=1.48.0",
     "pydantic-ai-slim[anthropic,duckduckgo]>=1.75.0",
+    "pytest-cov>=7.1.0",
     "pyyaml>=6.0.3",
     "tenacity>=9.1.2",
 ]
